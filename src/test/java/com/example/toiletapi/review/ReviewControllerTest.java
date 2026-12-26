@@ -41,6 +41,14 @@ class ReviewControllerTest {
         when(jwtDecoder.decode("synthetic")).thenReturn(Jwt.withTokenValue("synthetic").header("alg","HS256").subject("1")
                 .claim("auth_version",7).issuedAt(Instant.now()).expiresAt(Instant.now().plusSeconds(60)).build());
     }
+    @Test void publicMapSummariesOnlyExposeListFieldsAndNeverUseHttpCaches() throws Exception {
+        when(service.summaries(List.of(2L, 1L))).thenReturn(List.of(new ReviewModels.ListSummary(1, 2, 4.0, 4.5)));
+        mvc.perform(get("/api/v1/toilets/reviews/summaries").param("ids", "2,1"))
+                .andExpect(status().isOk()).andExpect(header().string("Cache-Control", "private, no-store"))
+                .andExpect(content().json("""
+                        [{"toiletId":1,"count":2,"rating":4.0,"averageRating":4.5}]
+                        """, org.springframework.test.json.JsonCompareMode.STRICT));
+    }
     @Test void anonymousPublicReadButAuthenticationRequiredForAllOwnerPaths() throws Exception {
         when(service.publicPage(1,null,10)).thenReturn(new ReviewModels.Page(List.of(),null,false));
         mvc.perform(get("/api/v1/toilets/1/reviews")).andExpect(status().isOk()).andExpect(header().string("Cache-Control","private, no-store"));

@@ -34,6 +34,7 @@ public final class ReviewModels {
     /** Frequency check only; a new submission must still pass session, policy and location validation. */
     public record CreationStatus(boolean canCreate, String existingReviewId, OffsetDateTime nextAllowedAt) { }
     public record CreationConflict(String code, String message, String existingReviewId, OffsetDateTime nextAllowedAt) { }
+    public record ListSummary(long toiletId, long count, Double rating, Double averageRating) { }
     public record Summary(long count, Double rating, Double averageRating, Double paperPercent,
                           long paperSampleCount, Integer latestWaitMinutes, OffsetDateTime latestWaitAt, ReviewCrowding crowding) { }
 }

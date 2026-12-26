@@ -55,6 +55,27 @@ class ReviewDatabaseTest {
     long id(Item item){return Long.parseLong(item.id());}
     void failure(String code,Supplier<?> action){assertEquals(code,assertThrows(ReviewFailure.class,()->call(action)).code());}
 
+    @Test void mapSummariesMatchDetailsAndOmitHiddenAndUnknownFacilities() {
+        create("목록 검증");
+        jdbc.update("UPDATE toilet SET visibility_status='HIDDEN' WHERE toilet_id=3");
+        var detail = service.summary(1);
+        assertEquals(List.of(
+                new ListSummary(1, 1, detail.rating(), detail.averageRating()),
+                new ListSummary(2, 0, null, null)),
+                service.summaries(List.of(3L, 2L, 1L, 1L, 999L)));
+        assertEquals(19, service.summaries(java.util.stream.LongStream.rangeClosed(1, 20).boxed().toList()).size());
+    }
+
+    @Test void mapSummariesLimitTheInputBeforeDeduplication() {
+        assertThrows(IllegalArgumentException.class, () -> service.summaries(List.of()));
+        assertThrows(IllegalArgumentException.class, () -> service.summaries(List.of(0L)));
+        assertThrows(IllegalArgumentException.class, () -> service.summaries(Arrays.asList(1L, null)));
+        assertThrows(IllegalArgumentException.class, () -> service.summaries(Collections.nCopies(21, 1L)));
+        var disabled = new ReviewService(mock(ReviewRepository.class), policies,
+                new ReviewConfiguration.ReviewSettings(false,60,10), clock, key -> {});
+        assertThrows(ReviewFailure.class, () -> disabled.summaries(List.of(1L)));
+    }
+
     @Test void growthRunsAfterSuccessfulWritesAndAcceptedRetriesNeverDuplicateTheHook() {
         var growth=mock(GrowthService.class);
         service=new ReviewService(new ReviewRepository(jdbc),policies,new ReviewConfiguration.ReviewSettings(true,60,10),clock,key->{},growth);
