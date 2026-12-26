@@ -182,7 +182,7 @@ public class AnalyticsEventService {
         if (path.equals("/regions") || path.matches("/regions/[^/]+(?:/[^/]+)?")) return "/regions";
         if (path.matches("/toilet/\\d+") || "/toilet/:id".equals(path)) return "/toilet/:id";
         if (path.matches("/policies/(terms|privacy|location|all)")) return path;
-        if (path.equals("/account")) return path;
+        if (path.equals("/account") || path.equals("/map")) return path;
         if ("/".equals(path)) return path;
         return "/other";
     }
