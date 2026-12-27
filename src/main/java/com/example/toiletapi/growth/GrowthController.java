@@ -14,13 +14,18 @@ import org.springframework.http.HttpStatus;
 import java.util.List;
 import org.springframework.web.bind.annotation.RestController;
 
-/** Private member growth data. Authorization and current account state are checked by GrowthService. */
+/** GrowthService checks account state for every personalized response. */
 @RestController
 @RequestMapping("/api/v1/growth")
 public class GrowthController {
     private final GrowthService growth;
 
     public GrowthController(GrowthService growth) { this.growth = growth; }
+
+    @GetMapping("/ranking")
+    public PublicGrowthRankingRepository.Ranking ranking(@AuthenticationPrincipal Jwt jwt) {
+        return growth.ranking(jwt == null ? null : actor(jwt));
+    }
 
     @GetMapping("/me")
     public GrowthService.Summary me(@AuthenticationPrincipal Jwt jwt) {

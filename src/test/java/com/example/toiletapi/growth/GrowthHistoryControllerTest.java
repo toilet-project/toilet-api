@@ -42,6 +42,33 @@ class GrowthHistoryControllerTest {
                 .issuedAt(Instant.now()).expiresAt(Instant.now().plusSeconds(60)).build());
     }
 
+    @Test void onlyExactRankingGetIsPublicAndItsPayloadNeverCarriesAccountData() throws Exception {
+        var top = new PublicGrowthRankingRepository.Item(1, 3, "토**", false);
+        when(growth.ranking(null)).thenReturn(new PublicGrowthRankingRepository.Ranking(List.of(top), null));
+        mvc.perform(get("/api/v1/growth/ranking").param("userId", "1"))
+                .andExpect(status().isOk()).andExpect(header().string("Cache-Control", "private, no-store"))
+                .andExpect(jsonPath("$.items[0].rank").value(1))
+                .andExpect(jsonPath("$.items[0].level").value(3))
+                .andExpect(jsonPath("$.items[0].nickname").value("토**"))
+                .andExpect(jsonPath("$.items[0].isMe").value(false))
+                .andExpect(jsonPath("$.items[0].length()").value(4))
+                .andExpect(jsonPath("$.me").doesNotExist());
+        mvc.perform(post("/api/v1/growth/ranking")).andExpect(status().isUnauthorized());
+        mvc.perform(get("/api/v1/growth/ranking/1")).andExpect(status().isUnauthorized());
+        mvc.perform(get("/api/v1/growth/me")).andExpect(status().isUnauthorized());
+        verify(growth).ranking(null);
+        verifyNoMoreInteractions(growth);
+    }
+
+    @Test void rankingDerivesTheViewerOnlyFromTheValidatedJwt() throws Exception {
+        var me = new PublicGrowthRankingRepository.Item(11, 2, "토**", true);
+        when(growth.ranking(actor)).thenReturn(new PublicGrowthRankingRepository.Ranking(List.of(), me));
+        mvc.perform(get("/api/v1/growth/ranking").header("Authorization", "Bearer MEMBER").param("userId", "999"))
+                .andExpect(status().isOk()).andExpect(header().string("Cache-Control", "private, no-store"))
+                .andExpect(jsonPath("$.me.isMe").value(true)).andExpect(jsonPath("$.me.rank").value(11));
+        verify(growth).ranking(actor);
+    }
+
     @Test void legacyRequestRetainsItemsOnlyAndNeverSharedCaches() throws Exception {
         when(growth.history(actor)).thenReturn(new GrowthService.History(List.of(item)));
         mvc.perform(get("/api/v1/growth/history").header("Authorization","Bearer MEMBER"))

@@ -38,6 +38,7 @@ public class GrowthService {
     private static final int BRONZE_XP = 30, SILVER_XP = 50, GOLD_XP = 100;
     private static final int BRONZE_FACILITIES = 3, SILVER_FACILITIES = 10, GOLD_FACILITIES = 30;
     private final JdbcTemplate jdbc;
+    private final PublicGrowthRankingRepository rankings;
     private final PolicyConsentService policies;
     private final boolean enabled;
     private final Clock clock;
@@ -89,6 +90,7 @@ public class GrowthService {
 
     public GrowthService(JdbcTemplate jdbc, PolicyConsentService policies, boolean enabled, Clock clock) {
         this.jdbc = jdbc; this.policies = policies; this.enabled = enabled; this.clock = clock;
+        this.rankings = new PublicGrowthRankingRepository(jdbc);
     }
 
     /** For offline backup replay after the corresponding review author links have been removed. */
@@ -431,6 +433,17 @@ public class GrowthService {
                 (rs,i)->new HistoryItem(rs.getLong(1),rs.getInt(2),rs.getString(3),rs.getString(4),
                         rs.getObject(5,LocalDateTime.class),rs.getString(6)),actor.userId(),size,offset);
         return new HistoryPage(items,total,page,size);
+    }
+
+    /** Keep the top ten and an optional outside row on the same balance snapshot. */
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    public PublicGrowthRankingRepository.Ranking ranking(Actor viewer) {
+        if (viewer != null) requireActor(viewer, false);
+        if (!enabled) return new PublicGrowthRankingRepository.Ranking(List.of(), null);
+        var items = rankings.top(viewer == null ? null : viewer.userId());
+        var me = viewer != null && !items.isEmpty() && items.stream().noneMatch(PublicGrowthRankingRepository.Item::isMe)
+                ? rankings.own(viewer.userId()) : null;
+        return new PublicGrowthRankingRepository.Ranking(items, me);
     }
 
     /** Public review cards expose only the rank, never XP or a member identifier. One query serves a whole page. */
