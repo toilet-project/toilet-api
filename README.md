@@ -29,6 +29,14 @@
 
 옵션을 생략하면 기존 단일 영역 조회를 사용합니다. 이때 위도와 경도의 폭은 각각 최대 0.05도이며 격자 정렬은 필요하지 않습니다.
 
+### 공개 지도와 평점의 실데이터 비교
+
+`./gradlew -I scripts/map-live-preview.init.gradle mapLivePreviewJar`로 별도 검증용 실행 파일을 만듭니다. 이 실행기는 위의 좌표와 이름 묶음 조회 및 `GET /api/v1/toilets/reviews/summaries?ids=1,2`만 제공합니다. 리뷰 공개가 활성화된 환경에서만 사용합니다. 운영 애플리케이션과 마이그레이션, 스케줄러를 시작하지 않습니다.
+
+- `127.0.0.1`에서만 수신합니다. `MAP_PREVIEW_PORT`, `MAP_PREVIEW_EXPIRES_AT`(최대 2시간 이내의 UTC 시각), `MAP_PREVIEW_TOKEN`(임의의 64자리 소문자 16진수)을 프로세스 환경으로 전달합니다. 요청 헤더 `X-Map-Preview-Key`로 키를 확인합니다.
+- DB 접속에는 `TOILET_READER_HOST`, `TOILET_READER_PORT`, `TOILET_READER_DATABASE`, `TOILET_READER_USERNAME`, `TOILET_READER_PASSWORD`를 사용합니다. 연결마다 MySQL의 읽기 전용 상태를 검사하고 허용된 공개 조회문만 실행합니다. 키와 접속 정보를 파일이나 로그에 남기지 않습니다.
+- 실데이터를 외부 프리뷰에 연결하려면 대상과 공개 범위를 확인하고 별도 승인을 받습니다. 내부 응답 시간은 실제 브라우저나 Worker 속도와 구분합니다.
+
 ## 기술 및 실행 환경
 
 - Java 21 (Eclipse Temurin), Spring Boot, MySQL, Docker
