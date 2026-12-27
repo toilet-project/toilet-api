@@ -124,7 +124,8 @@ public class ReportPreviewServer {
         for (String file : List.of("V1__create_auth_data_model.sql", "V2__create_toilet_report_and_coordinate_revision.sql", "V4__create_user_notification.sql",
                 "V5__create_coordinate_quality_review.sql", "V7__create_policy_consent_model.sql", "V9__separate_coordinate_report_addresses.sql",
                 "V11__account_withdrawal_retention.sql", "V34__prepare_email_encryption.sql", "V26__create_toilet_translation.sql",
-                "V27__normalize_toilet_opening_hours.sql", "V29__track_translation_address_status.sql", "V37__add_quick_toilet_reports.sql"))
+                "V27__normalize_toilet_opening_hours.sql", "V29__track_translation_address_status.sql", "V37__add_quick_toilet_reports.sql",
+                "V46__ranking_publication.sql"))
             new ResourceDatabasePopulator(new ClassPathResource("db/migration/" + file)).execute(source);
         var jdbc = new JdbcTemplate(source);
         for (int id = 1; id <= 3; id++) {

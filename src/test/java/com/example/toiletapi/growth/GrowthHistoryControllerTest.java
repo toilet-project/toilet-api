@@ -43,13 +43,13 @@ class GrowthHistoryControllerTest {
     }
 
     @Test void onlyExactRankingGetIsPublicAndItsPayloadNeverCarriesAccountData() throws Exception {
-        var top = new PublicGrowthRankingRepository.Item(1, 3, "토**", false);
+        var top = new PublicGrowthRankingRepository.Item(1, 3, "토몽", false);
         when(growth.ranking(null)).thenReturn(new PublicGrowthRankingRepository.Ranking(List.of(top), null));
         mvc.perform(get("/api/v1/growth/ranking").param("userId", "1"))
                 .andExpect(status().isOk()).andExpect(header().string("Cache-Control", "private, no-store"))
                 .andExpect(jsonPath("$.items[0].rank").value(1))
                 .andExpect(jsonPath("$.items[0].level").value(3))
-                .andExpect(jsonPath("$.items[0].nickname").value("토**"))
+                .andExpect(jsonPath("$.items[0].nickname").value("토몽"))
                 .andExpect(jsonPath("$.items[0].isMe").value(false))
                 .andExpect(jsonPath("$.items[0].length()").value(4))
                 .andExpect(jsonPath("$.me").doesNotExist());
@@ -60,8 +60,22 @@ class GrowthHistoryControllerTest {
         verifyNoMoreInteractions(growth);
     }
 
+    @Test void publicRangesAreAllowlistedAndPrivateCacheHeadersRetained() throws Exception {
+        for (String range : List.of("1-10", "11-50", "51-100")) {
+            var selected = PublicGrowthRankingRepository.Range.parse(range);
+            when(growth.ranking(null, selected)).thenReturn(new PublicGrowthRankingRepository.Ranking(List.of(), null));
+            mvc.perform(get("/api/v1/growth/ranking").param("range", range))
+                    .andExpect(status().isOk()).andExpect(header().string("Cache-Control", "private, no-store"));
+            verify(growth).ranking(null, selected);
+        }
+        for (String range : List.of("", "0-10", "10-50", "1-100", "101-150")) {
+            mvc.perform(get("/api/v1/growth/ranking").param("range", range)).andExpect(status().isBadRequest());
+        }
+        verifyNoMoreInteractions(growth);
+    }
+
     @Test void rankingDerivesTheViewerOnlyFromTheValidatedJwt() throws Exception {
-        var me = new PublicGrowthRankingRepository.Item(11, 2, "토**", true);
+        var me = new PublicGrowthRankingRepository.Item(11, 2, "토몽", true);
         when(growth.ranking(actor)).thenReturn(new PublicGrowthRankingRepository.Ranking(List.of(), me));
         mvc.perform(get("/api/v1/growth/ranking").header("Authorization", "Bearer MEMBER").param("userId", "999"))
                 .andExpect(status().isOk()).andExpect(header().string("Cache-Control", "private, no-store"))

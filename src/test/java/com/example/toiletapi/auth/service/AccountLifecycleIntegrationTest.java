@@ -6,6 +6,10 @@ import com.example.toiletapi.auth.model.*;
 import com.example.toiletapi.auth.model.Role;
 import com.example.toiletapi.auth.repository.*;
 import com.example.toiletapi.policy.repository.UserPolicyConsentRepository;
+import com.example.toiletapi.policy.service.PolicyConsentService;
+import com.example.toiletapi.policy.model.PolicyKey;
+import com.example.toiletapi.growth.GrowthService;
+import com.example.toiletapi.growth.PublicGrowthRankingRepository;
 import com.example.toiletapi.global.time.KoreanTime;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.persistence.EntityManagerFactory;
@@ -32,7 +36,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 class AccountLifecycleIntegrationTest {
     @Configuration @EnableTransactionManagement
     @EnableJpaRepositories(basePackages = {"com.example.toiletapi.auth.repository", "com.example.toiletapi.policy.repository"})
-    @Import({AccountService.class, AccountRecoveryService.class, AccountErasureService.class, AuditLogService.class})
+    @Import({AccountService.class, AccountRecoveryService.class, AccountErasureService.class, AuditLogService.class, PolicyConsentService.class})
     static class Config {
         @Bean com.example.toiletapi.photo.PhotoService photoService(JdbcTemplate jdbc, PlatformTransactionManager manager) {
             return new com.example.toiletapi.photo.PhotoService(new com.example.toiletapi.photo.PhotoSettings(true,null,null,null,null,null,null),
@@ -48,7 +52,8 @@ class AccountLifecycleIntegrationTest {
             for (String file : new String[]{"V1__create_auth_data_model.sql", "V2__create_toilet_report_and_coordinate_revision.sql",
                     "V4__create_user_notification.sql", "V5__create_coordinate_quality_review.sql",
                     "V7__create_policy_consent_model.sql", "V11__account_withdrawal_retention.sql", "V12__create_location_reviews.sql", "V13__social_profile_photos.sql",
-                    "V14__profile_photo_cdn_purge.sql", "V34__prepare_email_encryption.sql", "V40__member_growth.sql"}) {
+                    "V14__profile_photo_cdn_purge.sql", "V34__prepare_email_encryption.sql", "V40__member_growth.sql",
+                    "V46__ranking_publication.sql"}) {
                 String ddl=new ClassPathResource("db/migration/"+file).getContentAsString(java.nio.charset.StandardCharsets.UTF_8);
                 if(!com.example.toiletapi.auth.support.NativeMySqlFixture.enabled())
                     ddl=ddl.replace("CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci","").replace("BOOLEAN","TINYINT");
@@ -77,6 +82,7 @@ class AccountLifecycleIntegrationTest {
     @Autowired UserRoleAssignmentRepository roles;
     @Autowired AccountWithdrawalRepository withdrawals;
     @Autowired AccountService accounts;
+    @Autowired PolicyConsentService policies;
     @Autowired AccountRecoveryService recovery;
     @Autowired AccountErasureService erasure;
     @Autowired RefreshTokenStore refresh;
@@ -147,6 +153,60 @@ class AccountLifecycleIntegrationTest {
         assertThat(user.getEmailMasked()).isNull();
         assertThat(socials.findAllByUserId(id)).singleElement().satisfies(s -> assertThat(s.getProviderEmailCiphertext()).isNull());
     }
+    @Test void rankingPublicationRequiresAnIndependentCurrentChoiceAndDoesNotSurviveRestoration() {
+        Long id = fixture();
+        jdbc.update("INSERT INTO growth_policy_snapshot VALUES(?,CURRENT_TIMESTAMP,0,10,2,20,30,50,100,3,5,10,50,100)",
+                GrowthService.POLICY_VERSION);
+        var ranking = new PublicGrowthRankingRepository(jdbc);
+        var top = PublicGrowthRankingRepository.Range.TOP;
+        assertThatThrownBy(() -> policies.changeRanking(id, 0, true, "1.0"))
+                .isInstanceOf(com.example.toiletapi.policy.service.PolicyConsentRequiredException.class);
+        var required = java.util.Set.of(PolicyKey.SERVICE_TERMS, PolicyKey.AGE_14_PLUS,
+                PolicyKey.PRIVACY_COLLECTION, PolicyKey.RANKING_PUBLICATION);
+        var initial = policies.agree(id, required);
+        assertThat(initial.consentRequired()).isFalse();
+        assertThat(initial.rankingConsentMissing()).isTrue();
+        assertThat(initial.agreedPolicies()).hasSize(3);
+        var preference = policies.ranking(id, 0);
+        assertThat(preference.enabled()).isTrue();
+        assertThat(preference.agreed()).isFalse();
+        assertThat(preference.contentPath()).isEqualTo("/policies/privacy#ranking");
+        assertThat(ranking.read(null, top).items()).isEmpty();
+        assertThatThrownBy(() -> policies.changeRanking(id, 1, true, "1.0"))
+                .isInstanceOf(org.springframework.web.server.ResponseStatusException.class);
+        assertThatThrownBy(() -> policies.changeRanking(id, 0, true, "old"))
+                .isInstanceOf(org.springframework.web.server.ResponseStatusException.class);
+        assertThat(policies.changeRanking(id, 0, false, "1.0").enabled()).isFalse();
+        assertThat(policies.ranking(id, 0).enabled()).isFalse();
+        assertThat(policies.status(id).agreedPolicies()).hasSize(3);
+        assertThat(policies.changeRanking(id, 0, true, "1.0").agreed()).isTrue();
+        assertThat(policies.status(id).rankingConsentMissing()).isFalse();
+        assertThat(policies.ranking(id, 0).agreed()).isTrue();
+        assertThat(ranking.read(null, top).items())
+                .containsExactly(new PublicGrowthRankingRepository.Item(1, 2, "원래 닉네임", false));
+        accounts.updateNickname(id, "변경된 이름");
+        assertThat(ranking.read(id, top).items())
+                .containsExactly(new PublicGrowthRankingRepository.Item(1, 2, "변경된 이름", true));
+        assertThat(policies.changeRanking(id, 0, true, "1.0").agreed()).isTrue();
+        assertThat(policies.status(id).agreedPolicies()).hasSize(4);
+        policies.changeRanking(id, 0, false, "1.0");
+        assertThat(policies.ranking(id, 0).agreed()).isFalse();
+        assertThat(ranking.read(id, top).items()).isEmpty();
+        assertThat(ranking.read(id, top).me()).isNull();
+        assertThat(policies.status(id).consentRequired()).isFalse();
+        assertThat(policies.status(id).agreedPolicies()).hasSize(3);
+        policies.changeRanking(id, 0, true, "1.0");
+        assertThat(policies.ranking(id, 0).agreed()).isTrue();
+        accounts.withdraw(id, true, AccountWithdrawal.CONSENT_VERSION);
+        var withdrawal = withdrawals.findById(id).orElseThrow();
+        recovery.confirm(new RecoveryChallengeStore.Proof(id, withdrawal.getWithdrawalKey()));
+        assertThatThrownBy(() -> policies.changeRanking(id, 0, true, "1.0"))
+                .isInstanceOf(org.springframework.web.server.ResponseStatusException.class);
+        policies.agree(id, required);
+        assertThat(policies.ranking(id, 2).agreed()).isFalse();
+        assertThat(ranking.read(null, top).items()).isEmpty();
+    }
+
     @Test void retentionIsOptionalAndUnknownConsentVersionCannotWithdraw() {
         Long id = fixture();
         assertThatThrownBy(() -> accounts.withdraw(id, true, "old")).isInstanceOf(org.springframework.web.server.ResponseStatusException.class);

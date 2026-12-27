@@ -112,6 +112,7 @@ class HomeRankLivePreviewServerTest {
         db.execute("CREATE TABLE app_user(user_id BIGINT PRIMARY KEY,status VARCHAR,display_name VARCHAR)");
         db.execute("CREATE TABLE growth_account(user_id BIGINT PRIMARY KEY,total_xp BIGINT)");
         db.execute("CREATE TABLE growth_policy_snapshot(policy_version VARCHAR)");
+        db.execute("CREATE TABLE policy_document(policy_key VARCHAR)");
         db.update("INSERT INTO growth_policy_snapshot VALUES(?)", GrowthService.POLICY_VERSION);
         db.update("INSERT INTO app_user VALUES(9001,'ACTIVE','김민수'),(9002,'SUSPENDED','이민수')");
         db.update("INSERT INTO growth_account VALUES(9001,80),(9002,95)");
@@ -157,7 +158,9 @@ class HomeRankLivePreviewServerTest {
             assertEquals("Park", popular.at("/reviews/0/translations/en").asString());
             assertEquals(0, popular.get("likes").size());
             assertEquals(0, popular.get("views").size());
-            verify(pool, times(3)).getConnection();
+            db.update("INSERT INTO policy_document VALUES('RANKING_PUBLICATION')");
+            assertEquals(0, json.readTree(reads.read(RANKING)).get("items").size());
+            verify(pool, times(4)).getConnection();
         }
     }
 }

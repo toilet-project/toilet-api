@@ -14,6 +14,7 @@ public class AppUser {
     @Column(name = "user_id") private Long id;
     @Enumerated(EnumType.STRING) @Column(nullable = false, length = 20) private UserStatus status = UserStatus.PENDING_CONSENT;
     @Column(name = "display_name", length = 100) private String displayName;
+    @Column(name = "ranking_enabled", nullable = false) private boolean rankingEnabled = true;
     @Column(length = 255) private String email;
     @Column(name = "email_ciphertext", length = 2048) private String emailCiphertext;
     @Column(name = "email_lookup_hash", length = 64) private String emailLookupHash;
@@ -52,6 +53,10 @@ public class AppUser {
 
     public void changeDisplayName(String displayName) {
         this.displayName = displayName;
+    }
+
+    public void changeRankingPreference(boolean enabled) {
+        this.rankingEnabled = enabled;
     }
 
     public String getMaskedEmail() {

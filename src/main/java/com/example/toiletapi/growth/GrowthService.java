@@ -435,15 +435,16 @@ public class GrowthService {
         return new HistoryPage(items,total,page,size);
     }
 
-    /** Keep the top ten and an optional outside row on the same balance snapshot. */
-    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    @Transactional(readOnly = true)
     public PublicGrowthRankingRepository.Ranking ranking(Actor viewer) {
+        return ranking(viewer, PublicGrowthRankingRepository.Range.TOP);
+    }
+
+    @Transactional(readOnly = true)
+    public PublicGrowthRankingRepository.Ranking ranking(Actor viewer, PublicGrowthRankingRepository.Range range) {
         if (viewer != null) requireActor(viewer, false);
         if (!enabled) return new PublicGrowthRankingRepository.Ranking(List.of(), null);
-        var items = rankings.top(viewer == null ? null : viewer.userId());
-        var me = viewer != null && !items.isEmpty() && items.stream().noneMatch(PublicGrowthRankingRepository.Item::isMe)
-                ? rankings.own(viewer.userId()) : null;
-        return new PublicGrowthRankingRepository.Ranking(items, me);
+        return rankings.read(viewer == null ? null : viewer.userId(), range);
     }
 
     /** Public review cards expose only the rank, never XP or a member identifier. One query serves a whole page. */

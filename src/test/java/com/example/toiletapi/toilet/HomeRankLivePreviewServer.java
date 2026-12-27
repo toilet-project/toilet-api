@@ -1,7 +1,9 @@
 package com.example.toiletapi.toilet;
 
 import com.example.toiletapi.engagement.EngagementConfiguration;
+import com.example.toiletapi.growth.GrowthService;
 import com.example.toiletapi.growth.PublicGrowthRankingRepository;
+import com.geupddong.growth.GrowthLevelPolicy;
 import com.example.toiletapi.review.ReviewConfiguration;
 import com.example.toiletapi.toilet.service.PopularToiletService;
 import com.example.toiletapi.toilet.translation.ToiletTranslationRepository;
@@ -153,7 +155,7 @@ public final class HomeRankLivePreviewServer {
 
     // Pin the reviewed, whitespace-normalized PreparedStatement text. Fail closed
     // on repository changes, including added fields in the public projections.
-    private static final String TOP = "d35f733ea82f4fe1e7a93efcdc88fb4e8350c6d6f72e64fa5c72ec138e0e7ce0";
+    private static final String TOP = "ed994ab9c49a9af576638b96d5975e255ee4564890042dd68433139dbd60aa51";
     private static final String DISTRICT = "81d4e29e176c276e51e8a005a2def7cf6697922c8fe1f3e0e10486541502cd9d";
     private static final String NAMES = "c5bb0939293a168cbc35a7e778ff1ce85bff43bd950b7a87c0938a23cefb7cb0";
 
@@ -214,13 +216,28 @@ public final class HomeRankLivePreviewServer {
     }
 
     static final class PublicReads {
-        private final PublicGrowthRankingRepository ranking;
+        // A temporary preview must never use the production nickname projection. Retire
+        // this legacy, masked read automatically when the optional policy is deployed.
+        private static final String MASKED_TOP = """
+                SELECT RANK() OVER (ORDER BY total_xp DESC) AS position, total_xp,
+                       CASE WHEN TRIM(display_name) REGEXP '^[가-힣A-Za-zぁ-んァ-ヺ一-龥]{2,30}$'
+                            THEN CONCAT(LEFT(TRIM(display_name), 1), '**') ELSE '사용자' END AS nickname
+                FROM (
+                    SELECT u.user_id, u.display_name, COALESCE(g.total_xp, 0) AS total_xp
+                    FROM app_user u LEFT JOIN growth_account g ON g.user_id = u.user_id
+                    WHERE u.status = 'ACTIVE'
+                      AND NOT EXISTS (SELECT 1 FROM policy_document WHERE policy_key = 'RANKING_PUBLICATION')
+                      AND EXISTS (SELECT 1 FROM growth_policy_snapshot WHERE policy_version = ?)
+                    ORDER BY total_xp DESC, u.user_id ASC LIMIT 10
+                ) leaders
+                ORDER BY total_xp DESC, user_id ASC
+                """;
+        private final JdbcTemplate jdbc;
         private final PopularToiletService popular;
 
         PublicReads(DataSource source) {
-            var jdbc = new JdbcTemplate(source);
+            jdbc = new JdbcTemplate(source);
             var named = new NamedParameterJdbcTemplate(jdbc);
-            ranking = new PublicGrowthRankingRepository(jdbc);
             // Only aggregate reads use this instance. Never load production identity secrets.
             popular = new PopularToiletService(named,
                     new ToiletTranslationService(new ToiletTranslationRepository(named)), Clock.systemUTC(),
@@ -229,8 +246,12 @@ public final class HomeRankLivePreviewServer {
         }
 
         byte[] read(URI uri) {
-            if (RANKING.equals(uri.getRawPath()))
-                return JSON.writeValueAsBytes(new PublicGrowthRankingRepository.Ranking(ranking.top(null), null));
+            if (RANKING.equals(uri.getRawPath())) {
+                var items = jdbc.query(MASKED_TOP, (rs, row) -> new PublicGrowthRankingRepository.Item(
+                        rs.getLong("position"), GrowthLevelPolicy.level(rs.getLong("total_xp")),
+                        rs.getString("nickname"), false), GrowthService.POLICY_VERSION);
+                return JSON.writeValueAsBytes(new PublicGrowthRankingRepository.Ranking(items, null));
+            }
             if (!POPULAR.equals(uri.getRawPath())) throw new IllegalArgumentException();
             return JSON.writeValueAsBytes(popular.popular(uri.getRawQuery().substring("sigunguCode=".length())));
         }

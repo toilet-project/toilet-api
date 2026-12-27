@@ -23,6 +23,8 @@ import com.example.toiletapi.auth.service.UserRolePolicyService;
 import com.example.toiletapi.auth.service.AccountService;
 import com.example.toiletapi.policy.service.PolicyConsentService;
 import com.example.toiletapi.policy.dto.PolicyConsentStatusResponse;
+import com.example.toiletapi.policy.controller.PolicyController;
+import com.example.toiletapi.policy.dto.RankingPublicationResponse;
 import com.example.toiletapi.global.config.CorsConfig;
 import java.time.Duration;
 import java.time.Instant;
@@ -36,7 +38,7 @@ import org.springframework.security.oauth2.jwt.JwtDecoder;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
 
-@WebMvcTest(value = {AuthController.class, OAuthLoginRedirectController.class}, properties = {
+@WebMvcTest(value = {AuthController.class, OAuthLoginRedirectController.class, PolicyController.class}, properties = {
         "account.retention.enabled=true",
         "account.erasure.enabled=true",
         "account.lifecycle.maintenance=false",
@@ -66,6 +68,8 @@ class AuthControllerTest {
     @MockitoBean
     private com.example.toiletapi.photo.PhotoService photoService;
     @MockitoBean
+    private com.example.toiletapi.photo.PhotoSync photoSync;
+    @MockitoBean
     private com.example.toiletapi.auth.service.AccountErasureService erasureService;
     @MockitoBean
     private OAuthLoginSuccessHandler oauthLoginSuccessHandler;
@@ -81,18 +85,58 @@ class AuthControllerTest {
         user.activateAfterConsent();
         when(jwtDecoder.decode("profile-photo-test")).thenReturn(jwt);
         when(userRepository.findById(7L)).thenReturn(Optional.of(user));
-        when(policyConsentService.status(7L)).thenReturn(new com.example.toiletapi.policy.dto.PolicyConsentStatusResponse(
-                false, java.util.List.of(), java.util.List.of()));
+        when(policyConsentService.status(7L)).thenReturn(new PolicyConsentStatusResponse(
+                false, java.util.List.of(), java.util.List.of(), true));
         when(photoService.state(7L)).thenReturn(new com.example.toiletapi.photo.PhotoService.State(
                 true, true, "12345678-1234-1234-1234-123456789abc"));
 
         mockMvc.perform(get("/api/v1/auth/me").header("Authorization", "Bearer profile-photo-test"))
                 .andExpect(status().isOk())
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath("$.rankingConsentPending").value(true))
                 .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath("$.profilePhoto.available").value(true))
                 .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath("$.profilePhoto.publicPhoto").value(true))
                 .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath("$.profilePhoto.imageVersion")
                         .value("12345678-1234-1234-1234-123456789abc"));
         verify(photoService).state(7L);
+        user.changeRankingPreference(false);
+        mockMvc.perform(get("/api/v1/auth/me").header("Authorization", "Bearer profile-photo-test"))
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath("$.rankingConsentPending").value(false));
+    }
+
+    @Test void rankingChoiceIsPrivateExplicitAndBoundToTheSignedInMember() throws Exception {
+        String path = "/api/v1/auth/consents/ranking";
+        var jwt = org.springframework.security.oauth2.jwt.Jwt.withTokenValue("ranking")
+                .header("alg", "HS256").subject("7").claim("roles", java.util.List.of("USER")).claim("auth_version", 3)
+                .issuedAt(Instant.now()).expiresAt(Instant.now().plusSeconds(300)).build();
+        when(jwtDecoder.decode("ranking")).thenReturn(jwt);
+        when(policyConsentService.ranking(7L, 3)).thenReturn(
+                new RankingPublicationResponse(true, false, "1.0", "/policies/privacy#ranking"));
+        when(policyConsentService.changeRanking(7L, 3, true, "1.0")).thenReturn(
+                new RankingPublicationResponse(true, true, "1.0", "/policies/privacy#ranking"));
+        mockMvc.perform(get(path)).andExpect(status().isUnauthorized());
+        mockMvc.perform(get(path).param("userId", "42").header("Authorization", "Bearer ranking"))
+                .andExpect(status().isOk()).andExpect(header().string("Cache-Control", org.hamcrest.Matchers.containsString("no-store")))
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath("$.enabled").value(true))
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath("$.agreed").value(false));
+        String body = "{\"enabled\":true,\"version\":\"1.0\"}";
+        var cookie = new jakarta.servlet.http.Cookie("geupddong_access", "ranking");
+        mockMvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put(path)
+                .contentType("application/json").content(body)).andExpect(status().isUnauthorized());
+        mockMvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put(path)
+                .cookie(cookie).contentType("application/json").content(body)).andExpect(status().isForbidden());
+        for (String invalid : java.util.List.of("{}", "{\"enabled\":1,\"version\":\"1.0\"}",
+                "{\"enabled\":\"true\",\"version\":\"1.0\"}", "{\"enabled\":true}", "{\"version\":\"1.0\"}")) {
+            mockMvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put(path)
+                    .header("Authorization", "Bearer ranking").contentType("application/json").content(invalid))
+                    .andExpect(status().isBadRequest());
+        }
+        mockMvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put(path)
+                .cookie(cookie).header("Origin", "https://geupddong.com").contentType("application/json").content(body))
+                .andExpect(status().isOk()).andExpect(header().string("Cache-Control", org.hamcrest.Matchers.containsString("no-store")))
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath("$.agreed").value(true));
+        verify(policyConsentService).changeRanking(7L, 3, true, "1.0");
+        verify(policyConsentService).ranking(7L, 3);
+        org.mockito.Mockito.verifyNoMoreInteractions(policyConsentService);
     }
 
     @Test

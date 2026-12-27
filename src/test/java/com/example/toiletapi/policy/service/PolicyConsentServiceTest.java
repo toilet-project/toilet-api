@@ -32,7 +32,7 @@ class PolicyConsentServiceTest {
     @Test
     void reportsMissingRequiredPolicies() {
         PolicyDocument terms = policy(1L, PolicyKey.SERVICE_TERMS);
-        when(policyRepository.findAllByActiveTrueAndRequiredTrueOrderByPolicyKeyAsc()).thenReturn(List.of(terms));
+        when(policyRepository.findAllByActiveTrueOrderByRequiredDescPolicyKeyAsc()).thenReturn(List.of(terms));
         when(consentRepository.findAllByUserIdAndWithdrawnAtIsNull(10L)).thenReturn(List.of());
 
         var result = service.status(10L);
@@ -48,7 +48,7 @@ class PolicyConsentServiceTest {
         PolicyDocument terms = policy(1L, PolicyKey.SERVICE_TERMS);
         PolicyDocument privacy = policy(2L, PolicyKey.PRIVACY_COLLECTION);
         when(userRepository.findById(10L)).thenReturn(Optional.of(user));
-        when(policyRepository.findAllByActiveTrueAndRequiredTrueOrderByPolicyKeyAsc())
+        when(policyRepository.findAllByActiveTrueOrderByRequiredDescPolicyKeyAsc())
                 .thenReturn(List.of(terms, privacy));
 
         assertThatThrownBy(() -> service.agree(10L, Set.of(PolicyKey.SERVICE_TERMS)))
@@ -65,7 +65,7 @@ class PolicyConsentServiceTest {
                 policy(3L, PolicyKey.AGE_14_PLUS));
         List<UserPolicyConsent> stored = new ArrayList<>();
         when(userRepository.findById(10L)).thenReturn(Optional.of(user));
-        when(policyRepository.findAllByActiveTrueAndRequiredTrueOrderByPolicyKeyAsc()).thenReturn(required);
+        when(policyRepository.findAllByActiveTrueOrderByRequiredDescPolicyKeyAsc()).thenReturn(required);
         when(consentRepository.findAllByUserIdAndWithdrawnAtIsNull(10L)).thenAnswer(ignored -> List.copyOf(stored));
         when(consentRepository.findByUserIdAndPolicyDocumentId(Mockito.eq(10L), any())).thenReturn(Optional.empty());
         when(consentRepository.save(any())).thenAnswer(invocation -> {

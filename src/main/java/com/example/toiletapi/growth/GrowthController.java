@@ -23,8 +23,10 @@ public class GrowthController {
     public GrowthController(GrowthService growth) { this.growth = growth; }
 
     @GetMapping("/ranking")
-    public PublicGrowthRankingRepository.Ranking ranking(@AuthenticationPrincipal Jwt jwt) {
-        return growth.ranking(jwt == null ? null : actor(jwt));
+    public PublicGrowthRankingRepository.Ranking ranking(@AuthenticationPrincipal Jwt jwt,
+            @RequestParam(required = false) String range) {
+        var viewer = jwt == null ? null : actor(jwt);
+        return range == null ? growth.ranking(viewer) : growth.ranking(viewer, PublicGrowthRankingRepository.Range.parse(range));
     }
 
     @GetMapping("/me")
