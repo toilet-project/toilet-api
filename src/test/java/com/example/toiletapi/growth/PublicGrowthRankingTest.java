@@ -48,7 +48,7 @@ class PublicGrowthRankingTest {
         user(8, "PENDING_CONSENT", "Tester", 900);
         var result = growth.ranking(null);
         assertNull(result.me());
-        assertEquals(List.of(1L,1L,3L,4L,4L), result.items().stream().map(i -> i.rank()).toList());
+        assertEquals(List.of(1L,2L,3L,4L,5L), result.items().stream().map(i -> i.rank()).toList());
         assertEquals(List.of(3,3,2,1,1), result.items().stream().map(i -> i.level()).toList());
         assertEquals(List.of("김민수","사용자","사용자","사용자","사용자"),
                 result.items().stream().map(i -> i.nickname()).toList());
@@ -62,14 +62,17 @@ class PublicGrowthRankingTest {
         user(12, "ACTIVE", "토몽", null);
         user(13, "SUSPENDED", "토몽", 1000);
         var inside = growth.ranking(new GrowthService.Actor(10, 7));
-        assertEquals(11, inside.items().size());
+        assertEquals(10, inside.items().size());
         assertEquals(1, inside.items().stream().filter(i -> i.isMe()).count());
         assertTrue(inside.items().get(9).isMe());
         assertNull(inside.me());
-        var outside = growth.ranking(new GrowthService.Actor(11, 7), PublicGrowthRankingRepository.Range.MIDDLE);
+        var outside = growth.ranking(new GrowthService.Actor(11, 7));
         assertTrue(outside.items().stream().noneMatch(i -> i.isMe()));
-        assertEquals(new PublicGrowthRankingRepository.Item(3, 3, "토몽", true), outside.me());
+        assertEquals(new PublicGrowthRankingRepository.Item(11, 3, "토몽", true), outside.me());
         assertEquals(12, growth.ranking(new GrowthService.Actor(12, 7)).me().rank());
+        var empty = growth.ranking(new GrowthService.Actor(10, 7), PublicGrowthRankingRepository.Range.LOWER);
+        assertTrue(empty.items().isEmpty());
+        assertEquals(10, empty.me().rank());
         verify(policies).requireEligibleUser(11L);
     }
 
@@ -109,13 +112,30 @@ class PublicGrowthRankingTest {
         assertTrue(lower.items().getFirst().isMe());
         assertEquals(100, lower.items().getLast().rank());
         assertNull(lower.me());
-        jdbc.update("UPDATE growth_account SET total_xp = 0");
-        var tie = growth.ranking(new GrowthService.Actor(102,7));
-        assertEquals(100, tie.items().size());
-        assertEquals(1, tie.me().rank());
-        var empty = growth.ranking(viewer, PublicGrowthRankingRepository.Range.MIDDLE);
-        assertTrue(empty.items().isEmpty());
-        assertEquals(1, empty.me().rank());
+    }
+
+    @Test void identicalXpAcrossAllRangesHasNoGapsOrDuplicatesAndKeepsTheSameOwnRank() {
+        for (int id = 102; id >= 1; id--) user(id, "ACTIVE", "이름 " + id, id == 102 ? 10 : 0);
+        var viewer = new GrowthService.Actor(100, 7);
+        for (var range : PublicGrowthRankingRepository.Range.values()) {
+            var result = growth.ranking(viewer, range);
+            assertEquals(range.last - range.first + 1, result.items().size());
+            for (int index = 0; index < result.items().size(); index++) {
+                var item = result.items().get(index);
+                int expected = range.first + index;
+                assertEquals(expected, item.rank());
+                assertEquals("이름 " + (expected == 1 ? 102 : expected - 1), item.nickname());
+                assertFalse(item.isMe());
+            }
+            assertEquals(new PublicGrowthRankingRepository.Item(101, 1, "이름 100", true), result.me());
+        }
+        for (int rank : List.of(10, 11, 50, 51, 100)) {
+            var range = rank <= 10 ? PublicGrowthRankingRepository.Range.TOP
+                    : rank <= 50 ? PublicGrowthRankingRepository.Range.MIDDLE : PublicGrowthRankingRepository.Range.LOWER;
+            var result = growth.ranking(new GrowthService.Actor(rank - 1, 7), range);
+            assertTrue(result.items().get(rank - range.first).isMe());
+            assertNull(result.me());
+        }
     }
 
     @Test void userControlledNamesArePlainTextOnly() {

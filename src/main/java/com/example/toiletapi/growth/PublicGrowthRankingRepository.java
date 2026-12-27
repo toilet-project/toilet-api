@@ -27,12 +27,12 @@ public final class PublicGrowthRankingRepository {
         }
     }
 
-    // Apply eligibility before ranking. Use the same snapshot for the range and the viewer,
-    // including ties across a boundary, empty ranges and a viewer outside a very large tie.
+    // Rank eligible members once, before selecting a range. The stable tiebreaker keeps
+    // both the viewer and the public rows on the same consecutive numbering.
     private static final String SQL = """
             WITH ranked AS (
                 SELECT u.user_id, COALESCE(g.total_xp, 0) AS total_xp,
-                       RANK() OVER (ORDER BY COALESCE(g.total_xp, 0) DESC) AS rank_no
+                       ROW_NUMBER() OVER (ORDER BY COALESCE(g.total_xp, 0) DESC, u.user_id ASC) AS rank_no
                 FROM app_user u
                 JOIN user_policy_consent publication ON publication.user_id = u.user_id
                 LEFT JOIN growth_account g ON g.user_id = u.user_id
@@ -53,19 +53,12 @@ public final class PublicGrowthRankingRepository {
                         )
                   )
                   AND EXISTS (SELECT 1 FROM growth_policy_snapshot WHERE policy_version = ?)
-            ), selected AS (
-                SELECT * FROM ranked WHERE rank_no BETWEEN ? AND ?
-                ORDER BY rank_no, user_id LIMIT 100
             )
-            SELECT r.rank_no, r.total_xp, u.display_name, r.user_id = ? AS is_me, r.outside_range
-            FROM (
-                SELECT selected.*, FALSE AS outside_range FROM selected
-                UNION ALL
-                SELECT ranked.*, TRUE AS outside_range FROM ranked
-                WHERE user_id = ? AND NOT EXISTS (SELECT 1 FROM selected WHERE user_id = ?)
-            ) r
+            SELECT r.rank_no, r.total_xp, u.display_name, r.user_id = ? AS is_me
+            FROM ranked r
             JOIN app_user u ON u.user_id = r.user_id
-            ORDER BY r.rank_no, r.user_id
+            WHERE r.rank_no BETWEEN ? AND ? OR r.user_id = ?
+            ORDER BY r.rank_no
             """;
 
     private static final Pattern NAME = Pattern.compile("[\\p{L}\\p{M}\\p{N} _-]{2,30}");
@@ -90,10 +83,10 @@ public final class PublicGrowthRankingRepository {
             while (rs.next()) {
                 Item item = new Item(rs.getLong("rank_no"), GrowthLevelPolicy.level(rs.getLong("total_xp")),
                         nickname(rs.getString("display_name")), rs.getBoolean("is_me"));
-                if (rs.getBoolean("outside_range")) me = item;
-                else items.add(item);
+                if (item.rank() >= range.first && item.rank() <= range.last) items.add(item);
+                else if (item.isMe()) me = item;
             }
             return new Ranking(items, me);
-        }, GrowthService.POLICY_VERSION, range.first, range.last, viewerId, viewerId, viewerId);
+        }, GrowthService.POLICY_VERSION, viewerId, range.first, range.last, viewerId);
     }
 }

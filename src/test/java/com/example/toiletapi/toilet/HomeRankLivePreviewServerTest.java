@@ -114,8 +114,8 @@ class HomeRankLivePreviewServerTest {
         db.execute("CREATE TABLE growth_policy_snapshot(policy_version VARCHAR)");
         db.execute("CREATE TABLE policy_document(policy_key VARCHAR)");
         db.update("INSERT INTO growth_policy_snapshot VALUES(?)", GrowthService.POLICY_VERSION);
-        db.update("INSERT INTO app_user VALUES(9001,'ACTIVE','김민수'),(9002,'SUSPENDED','이민수')");
-        db.update("INSERT INTO growth_account VALUES(9001,80),(9002,95)");
+        db.update("INSERT INTO app_user VALUES(9003,'ACTIVE','강민수'),(9001,'ACTIVE','김민수'),(9002,'SUSPENDED','이민수')");
+        db.update("INSERT INTO growth_account VALUES(9003,80),(9001,80),(9002,95)");
         db.execute("CREATE TABLE toilet(toilet_id BIGINT PRIMARY KEY,name VARCHAR,visibility_status VARCHAR)");
         db.execute("CREATE TABLE toilet_region_assignment(toilet_id BIGINT,sigungu_code CHAR(5),status VARCHAR)");
         db.execute("CREATE TABLE toilet_region_decision(toilet_id BIGINT,sigungu_code CHAR(5))");
@@ -151,7 +151,8 @@ class HomeRankLivePreviewServerTest {
             var json = JsonMapper.builder().build();
             var ranking = json.readTree(reads.read(RANKING));
             assertEquals(json.readTree("""
-                    {"items":[{"rank":1,"level":3,"nickname":"김**","isMe":false}],"me":null}
+                    {"items":[{"rank":1,"level":3,"nickname":"김**","isMe":false},
+                              {"rank":2,"level":3,"nickname":"강**","isMe":false}],"me":null}
                     """), ranking);
             var popular = json.readTree(reads.read(POPULAR));
             assertEquals(2, popular.get("reviews").size());

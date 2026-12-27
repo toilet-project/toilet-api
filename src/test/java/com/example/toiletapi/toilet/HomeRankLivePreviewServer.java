@@ -155,7 +155,7 @@ public final class HomeRankLivePreviewServer {
 
     // Pin the reviewed, whitespace-normalized PreparedStatement text. Fail closed
     // on repository changes, including added fields in the public projections.
-    private static final String TOP = "ed994ab9c49a9af576638b96d5975e255ee4564890042dd68433139dbd60aa51";
+    private static final String TOP = "5f8070bafce644dc04a545002df6964c1afd542dad9d7479b19e307aa33f8032";
     private static final String DISTRICT = "81d4e29e176c276e51e8a005a2def7cf6697922c8fe1f3e0e10486541502cd9d";
     private static final String NAMES = "c5bb0939293a168cbc35a7e778ff1ce85bff43bd950b7a87c0938a23cefb7cb0";
 
@@ -219,7 +219,7 @@ public final class HomeRankLivePreviewServer {
         // A temporary preview must never use the production nickname projection. Retire
         // this legacy, masked read automatically when the optional policy is deployed.
         private static final String MASKED_TOP = """
-                SELECT RANK() OVER (ORDER BY total_xp DESC) AS position, total_xp,
+                SELECT ROW_NUMBER() OVER (ORDER BY total_xp DESC, user_id ASC) AS position, total_xp,
                        CASE WHEN TRIM(display_name) REGEXP '^[가-힣A-Za-zぁ-んァ-ヺ一-龥]{2,30}$'
                             THEN CONCAT(LEFT(TRIM(display_name), 1), '**') ELSE '사용자' END AS nickname
                 FROM (
