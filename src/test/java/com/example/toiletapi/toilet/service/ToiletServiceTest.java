@@ -3,10 +3,12 @@ package com.example.toiletapi.toilet.service;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 import static org.mockito.Mockito.lenient;
 import static org.mockito.ArgumentMatchers.anyCollection;
@@ -32,6 +34,8 @@ import java.util.Optional;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
@@ -131,6 +135,40 @@ class ToiletServiceTest {
         assertThrows(IllegalArgumentException.class, () -> toiletService.getMapCellMarkers(
                 new BigDecimal("37.50"), new BigDecimal("38.00"),
                 new BigDecimal("127.00"), new BigDecimal("127.05")));
+        verifyNoInteractions(toiletRepository);
+    }
+
+    @Test
+    void cellPointsNeedOnlyOneBoundedProjectionIncludingOuterEdges() {
+        BigDecimal south = new BigDecimal("39.80"), north = new BigDecimal("40");
+        BigDecimal west = new BigDecimal("124"), east = new BigDecimal("124.2000");
+        var point = mock(ToiletFilterPointProjection.class);
+        when(point.getId()).thenReturn(321L);
+        when(point.getLatitude()).thenReturn(north);
+        when(point.getLongitude()).thenReturn(west);
+        when(point.getFilterFlags()).thenReturn(0);
+        when(toiletRepository.findMapCellPoints(south, north, west, east)).thenReturn(List.of(point));
+
+        var points = toiletService.getMapCellPoints(south, north, west, east);
+
+        assertEquals(1, points.size());
+        assertArrayEquals(new double[] {321, 40, 124, 0}, points.getFirst());
+        verify(toiletRepository).findMapCellPoints(south, north, west, east);
+        verifyNoMoreInteractions(toiletRepository);
+        verifyNoInteractions(openingHoursService, translationService, displayGroupRepository);
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            "31.95, 32, 127, 127.05", "40, 40.05, 127, 127.05",
+            "37, 37.05, 123.95, 124", "37, 37.05, 132, 132.05",
+            "37, 37.25, 127, 127.05", "37, 37.05, 127, 127.25",
+            "37.01, 37.06, 127, 127.05", "37, 37.05, 127, 127.01",
+            "37, 37, 127, 127.05", "37, 37.05, 127.05, 127"
+    })
+    void cellPointsRejectUnboundedOrPartialCellsBeforeQuerying(
+            BigDecimal south, BigDecimal north, BigDecimal west, BigDecimal east) {
+        assertThrows(IllegalArgumentException.class, () -> toiletService.getMapCellPoints(south, north, west, east));
         verifyNoInteractions(toiletRepository);
     }
 

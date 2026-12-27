@@ -10,6 +10,7 @@ import com.example.toiletapi.toilet.dto.ToiletTranslationResponse;
 import com.example.toiletapi.global.exception.ToiletNotFoundException;
 import com.example.toiletapi.quality.repository.ToiletDisplayGroupRepository;
 import com.example.toiletapi.toilet.openinghours.OpeningHoursService;
+import com.example.toiletapi.toilet.repository.ToiletFilterPointProjection;
 import com.example.toiletapi.toilet.repository.ToiletRepository;
 import com.example.toiletapi.toilet.translation.ToiletTranslationService;
 import java.math.BigDecimal;
@@ -30,6 +31,8 @@ public class ToiletService {
     private static final int MIN_KAKAO_MAP_LEVEL = 1;
     private static final int MAX_KAKAO_MAP_LEVEL = 14;
     private static final int CLUSTER_MIN_ZOOM_LEVEL = 10;
+    private static final BigDecimal MAP_CELL_SIZE = new BigDecimal("0.05");
+    private static final BigDecimal MAX_POINT_SPAN = MAP_CELL_SIZE.multiply(BigDecimal.valueOf(4));
 
     private final ToiletRepository toiletRepository;
     private final ToiletDisplayGroupRepository displayGroupRepository;
@@ -136,8 +139,8 @@ public class ToiletService {
         validateBounds(southLat, northLat, westLng, eastLng, 8);
         if (southLat.compareTo(new BigDecimal("32")) < 0 || northLat.compareTo(new BigDecimal("40")) > 0
                 || westLng.compareTo(new BigDecimal("124")) < 0 || eastLng.compareTo(new BigDecimal("132")) > 0
-                || northLat.subtract(southLat).compareTo(new BigDecimal("0.05")) > 0
-                || eastLng.subtract(westLng).compareTo(new BigDecimal("0.05")) > 0) {
+                || northLat.subtract(southLat).compareTo(MAP_CELL_SIZE) > 0
+                || eastLng.subtract(westLng).compareTo(MAP_CELL_SIZE) > 0) {
             throw new IllegalArgumentException("지도 셀 영역이 허용 범위를 벗어났습니다.");
         }
         var rows = toiletRepository.findMarkerRowsByBounds(southLat, northLat, westLng, eastLng);
@@ -159,6 +162,22 @@ public class ToiletService {
         return ToiletMapSearchResponse.markers(8, markers);
     }
 
+    /** Up to four complete cells per axis, including points on shared boundaries. */
+    public List<double[]> getMapCellPoints(
+            BigDecimal southLat, BigDecimal northLat, BigDecimal westLng, BigDecimal eastLng
+    ) {
+        if (!validCellSpan(southLat, northLat, 32, 40) || !validCellSpan(westLng, eastLng, 124, 132)) {
+            throw new IllegalArgumentException("지도 좌표는 0.05도 격자에 맞춰 가로와 세로 각각 1~4칸까지 조회할 수 있습니다.");
+        }
+        return filterPoints(toiletRepository.findMapCellPoints(southLat, northLat, westLng, eastLng));
+    }
+
+    private static boolean validCellSpan(BigDecimal start, BigDecimal end, int lower, int upper) {
+        return start.compareTo(BigDecimal.valueOf(lower)) >= 0 && end.compareTo(BigDecimal.valueOf(upper)) <= 0
+                && start.compareTo(end) < 0 && end.subtract(start).compareTo(MAX_POINT_SPAN) <= 0
+                && start.remainder(MAP_CELL_SIZE).signum() == 0 && end.remainder(MAP_CELL_SIZE).signum() == 0;
+    }
+
     /** A compact, unlocalized source for the shared edge cluster snapshot. */
     public List<double[]> getPublicClusterPoints() {
         return toiletRepository.findPublicClusterPoints().stream()
@@ -168,7 +187,11 @@ public class ToiletService {
 
     /** Versioned compact public metadata; liked IDs and member data never enter the shared snapshot. */
     public List<double[]> getPublicFilterPoints() {
-        return toiletRepository.findPublicFilterPoints().stream()
+        return filterPoints(toiletRepository.findPublicFilterPoints());
+    }
+
+    private static List<double[]> filterPoints(List<ToiletFilterPointProjection> points) {
+        return points.stream()
                 .map(row -> new double[] { row.getId(), row.getLatitude().doubleValue(),
                         row.getLongitude().doubleValue(), row.getFilterFlags() })
                 .toList();

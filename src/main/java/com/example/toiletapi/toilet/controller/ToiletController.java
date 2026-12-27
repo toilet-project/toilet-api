@@ -65,6 +65,21 @@ public class ToiletController {
         return toiletService.getMapCellMarkers(southLat, northLat, westLng, eastLng);
     }
 
+    /** Public marker tuples [id, latitude, longitude, filterFlags] for a bounded rectangle. */
+    @GetMapping("/map-cell-points")
+    public ResponseEntity<List<double[]>> getMapCellPoints(
+            @RequestParam BigDecimal southLat,
+            @RequestParam BigDecimal northLat,
+            @RequestParam BigDecimal westLng,
+            @RequestParam BigDecimal eastLng
+    ) {
+        var points = toiletService.getMapCellPoints(southLat, northLat, westLng, eastLng);
+        return ResponseEntity.ok().header("X-Map-Filter-Schema", "3")
+                .header("X-Map-Point-Count", Integer.toString(points.size()))
+                .header("Cache-Control", "no-store")
+                .body(points);
+    }
+
     /** Public coordinates only; the WEB Worker caches this response before serving cluster requests. */
     @GetMapping("/map-cluster-points")
     public List<double[]> getMapClusterPoints(

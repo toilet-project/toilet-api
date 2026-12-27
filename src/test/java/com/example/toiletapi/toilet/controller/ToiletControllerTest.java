@@ -21,6 +21,7 @@ import com.example.toiletapi.toilet.dto.ToiletMapSearchResponse;
 import com.example.toiletapi.toilet.dto.ToiletTranslationResponse;
 import com.example.toiletapi.toilet.service.ToiletService;
 import com.example.toiletapi.toilet.service.MapClusterSourceAuth;
+import java.math.BigDecimal;
 import java.util.List;
 import java.time.Instant;
 import java.util.Map;
@@ -102,6 +103,40 @@ class ToiletControllerTest {
                 .andExpect(jsonPath("$.toilets[0].translations.en.name").value("Cultural Center"))
                 .andExpect(jsonPath("$.toilets[0].translations.en.roadAddress").isEmpty());
         verify(toiletService).getMapCellMarkers(any(), any(), any(), any());
+    }
+
+    @Test
+    void mapCellPointsExposeOnlyPublicTuplesAndVersion() throws Exception {
+        when(toiletService.getMapCellPoints(any(), any(), any(), any()))
+                .thenReturn(List.of(new double[] {101, 37.52, 127.02, 127}));
+
+        mockMvc.perform(get("/api/v1/toilets/map-cell-points")
+                        .param("southLat", "37.50").param("northLat", "37.60")
+                        .param("westLng", "127.00").param("eastLng", "127.15"))
+                .andExpect(status().isOk())
+                .andExpect(header().string("X-Map-Filter-Schema", "3"))
+                .andExpect(header().string("X-Map-Point-Count", "1"))
+                .andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(jsonPath("$.length()").value(1))
+                .andExpect(jsonPath("$[0].length()").value(4))
+                .andExpect(jsonPath("$[0][0]").value(101))
+                .andExpect(jsonPath("$[0][1]").value(37.52))
+                .andExpect(jsonPath("$[0][2]").value(127.02))
+                .andExpect(jsonPath("$[0][3]").value(127));
+        verify(toiletService).getMapCellPoints(new BigDecimal("37.50"), new BigDecimal("37.60"),
+                new BigDecimal("127.00"), new BigDecimal("127.15"));
+    }
+
+    @Test
+    void mapCellPointsRequireAllBoundsAndReturnAnArrayForAnEmptyCell() throws Exception {
+        mockMvc.perform(get("/api/v1/toilets/map-cell-points")).andExpect(status().isBadRequest());
+        mockMvc.perform(get("/api/v1/toilets/map-cell-points")
+                        .param("southLat", "37.50").param("northLat", "37.55")
+                        .param("westLng", "127.00").param("eastLng", "127.05"))
+                .andExpect(status().isOk())
+                .andExpect(header().string("X-Map-Point-Count", "0"))
+                .andExpect(jsonPath("$").isArray())
+                .andExpect(jsonPath("$.length()").value(0));
     }
 
     @Test

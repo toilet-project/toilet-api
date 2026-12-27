@@ -66,6 +66,14 @@ public interface ToiletRepository extends JpaRepository<Toilet, Long> {
             """, nativeQuery = true)
     List<ToiletClusterPointProjection> findPublicClusterPoints();
 
+    @Query(value = MapFilterSql.POINTS + MapFilterSql.BOUNDS, nativeQuery = true)
+    List<ToiletFilterPointProjection> findMapCellPoints(
+            @Param("southLat") BigDecimal southLat,
+            @Param("northLat") BigDecimal northLat,
+            @Param("westLng") BigDecimal westLng,
+            @Param("eastLng") BigDecimal eastLng
+    );
+
     @Query(value = MapFilterSql.PUBLIC_POINTS, nativeQuery = true)
     List<ToiletFilterPointProjection> findPublicFilterPoints();
 
