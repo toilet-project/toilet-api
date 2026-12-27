@@ -21,6 +21,14 @@
 
 응답은 공개 시설의 `[시설 ID, 위도, 경도, 필터 비트]` 배열입니다. 회원 정보나 번역을 조회하지 않습니다. 클라이언트는 `X-Map-Filter-Schema`가 `3`이고 `X-Map-Point-Count`가 배열 길이와 일치할 때만 결과를 사용합니다. 빈 영역은 `[]`와 개수 `0`으로 반환합니다. 이웃 영역을 합칠 때는 경계에 걸친 시설을 ID 기준으로 한 번만 표시합니다.
 
+### 이름이 필요한 지도 마커 묶음 조회
+
+`GET /api/v1/toilets/map-cell?batch=true&southLat=37.5&northLat=37.6&westLng=126.9&eastLng=127.05`
+
+`batch=true`를 지정하면 위와 같은 격자에서 최대 6칸을 한 번에 조회합니다. 가로와 세로는 각각 4칸 이하이며 3×2, 2×3, 4×1 등이 가능합니다. 응답에는 공개 마커, 필터 비트, 표시 그룹과 번역 이름만 포함합니다. `translations`의 각 언어에는 `name`만 있습니다. `meta.total_count`와 `meta.result_count`는 모두 `toilets` 배열 길이와 일치합니다.
+
+옵션을 생략하면 기존 단일 영역 조회를 사용합니다. 이때 위도와 경도의 폭은 각각 최대 0.05도이며 격자 정렬은 필요하지 않습니다.
+
 ## 기술 및 실행 환경
 
 - Java 21 (Eclipse Temurin), Spring Boot, MySQL, Docker

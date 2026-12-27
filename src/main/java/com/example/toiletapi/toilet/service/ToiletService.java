@@ -5,12 +5,14 @@ import com.example.toiletapi.toilet.dto.ToiletDetailResponse;
 import com.example.toiletapi.toilet.dto.ToiletRegionResponse;
 import com.example.toiletapi.toilet.dto.ToiletMapSearchResponse;
 import com.example.toiletapi.toilet.dto.ToiletMapResponse;
+import com.example.toiletapi.toilet.dto.ToiletMapCellBatch;
 import com.example.toiletapi.toilet.dto.OpeningHoursResponse;
 import com.example.toiletapi.toilet.dto.ToiletTranslationResponse;
 import com.example.toiletapi.global.exception.ToiletNotFoundException;
 import com.example.toiletapi.quality.repository.ToiletDisplayGroupRepository;
 import com.example.toiletapi.toilet.openinghours.OpeningHoursService;
 import com.example.toiletapi.toilet.repository.ToiletFilterPointProjection;
+import com.example.toiletapi.toilet.repository.ToiletMarkerProjection;
 import com.example.toiletapi.toilet.repository.ToiletRepository;
 import com.example.toiletapi.toilet.translation.ToiletTranslationService;
 import java.math.BigDecimal;
@@ -32,7 +34,8 @@ public class ToiletService {
     private static final int MAX_KAKAO_MAP_LEVEL = 14;
     private static final int CLUSTER_MIN_ZOOM_LEVEL = 10;
     private static final BigDecimal MAP_CELL_SIZE = new BigDecimal("0.05");
-    private static final BigDecimal MAX_POINT_SPAN = MAP_CELL_SIZE.multiply(BigDecimal.valueOf(4));
+    private static final BigDecimal MAX_CELL_SPAN = MAP_CELL_SIZE.multiply(BigDecimal.valueOf(4));
+    private static final int MAX_NAMED_CELLS = 6;
 
     private final ToiletRepository toiletRepository;
     private final ToiletDisplayGroupRepository displayGroupRepository;
@@ -143,13 +146,8 @@ public class ToiletService {
                 || eastLng.subtract(westLng).compareTo(MAP_CELL_SIZE) > 0) {
             throw new IllegalArgumentException("지도 셀 영역이 허용 범위를 벗어났습니다.");
         }
-        var rows = toiletRepository.findMarkerRowsByBounds(southLat, northLat, westLng, eastLng);
-        var ids = rows.stream().map(row -> row.getId()).toList();
-        var displayGroups = displayGroupRepository.assignmentsFor(ids);
-        var names = translationService.currentMarkerNames(ids);
-        var markers = rows.stream().map(row -> {
-            var assignment = displayGroups.get(row.getId());
-            var translations = names.getOrDefault(row.getId(), Map.<String, String>of()).entrySet().stream()
+        var markers = readCellMarkers(southLat, northLat, westLng, eastLng, (row, assignment, names) -> {
+            var translations = names.entrySet().stream()
                     .collect(java.util.stream.Collectors.toUnmodifiableMap(
                             Map.Entry::getKey,
                             entry -> new ToiletTranslationResponse(entry.getValue(), null, null)));
@@ -158,23 +156,61 @@ public class ToiletService {
                     assignment == null ? null : assignment.groupId(),
                     assignment == null ? null : assignment.displayName(),
                     assignment == null ? Map.of() : assignment.translations(), translations, row.getFilterFlags());
-        }).toList();
+        });
         return ToiletMapSearchResponse.markers(8, markers);
+    }
+
+    public ToiletMapCellBatch getMapCellBatch(
+            BigDecimal southLat, BigDecimal northLat, BigDecimal westLng, BigDecimal eastLng
+    ) {
+        int count = cellCount(southLat, northLat, westLng, eastLng);
+        if (count > MAX_NAMED_CELLS) {
+            throw new IllegalArgumentException("이름이 포함된 지도 마커는 한 번에 최대 6칸까지 조회할 수 있습니다.");
+        }
+        return ToiletMapCellBatch.of(readCellMarkers(southLat, northLat, westLng, eastLng, (row, group, names) -> {
+            var translations = names.entrySet().stream().collect(java.util.stream.Collectors.toUnmodifiableMap(
+                    Map.Entry::getKey, entry -> new ToiletMapCellBatch.Translation(entry.getValue())));
+            return new ToiletMapCellBatch.Marker(row.getId(), row.getName(), row.getToiletType(),
+                    row.getLatitude().doubleValue(), row.getLongitude().doubleValue(),
+                    group == null ? null : group.groupId(), group == null ? null : group.displayName(),
+                    group == null ? Map.of() : group.translations(), translations, row.getFilterFlags(), 3);
+        }));
+    }
+
+    @FunctionalInterface
+    private interface MarkerMapper<T> {
+        T map(ToiletMarkerProjection row, ToiletDisplayGroupRepository.Assignment group, Map<String, String> names);
+    }
+
+    private <T> List<T> readCellMarkers(BigDecimal southLat, BigDecimal northLat, BigDecimal westLng,
+                                       BigDecimal eastLng, MarkerMapper<T> mapper) {
+        var rows = toiletRepository.findMarkerRowsByBounds(southLat, northLat, westLng, eastLng);
+        var ids = rows.stream().map(ToiletMarkerProjection::getId).toList();
+        var groups = displayGroupRepository.assignmentsFor(ids);
+        var names = translationService.currentMarkerNames(ids);
+        return rows.stream().map(row -> mapper.map(row, groups.get(row.getId()),
+                names.getOrDefault(row.getId(), Map.of()))).toList();
     }
 
     /** Up to four complete cells per axis, including points on shared boundaries. */
     public List<double[]> getMapCellPoints(
             BigDecimal southLat, BigDecimal northLat, BigDecimal westLng, BigDecimal eastLng
     ) {
+        cellCount(southLat, northLat, westLng, eastLng);
+        return filterPoints(toiletRepository.findMapCellPoints(southLat, northLat, westLng, eastLng));
+    }
+
+    private static int cellCount(BigDecimal southLat, BigDecimal northLat, BigDecimal westLng, BigDecimal eastLng) {
         if (!validCellSpan(southLat, northLat, 32, 40) || !validCellSpan(westLng, eastLng, 124, 132)) {
             throw new IllegalArgumentException("지도 좌표는 0.05도 격자에 맞춰 가로와 세로 각각 1~4칸까지 조회할 수 있습니다.");
         }
-        return filterPoints(toiletRepository.findMapCellPoints(southLat, northLat, westLng, eastLng));
+        return northLat.subtract(southLat).divide(MAP_CELL_SIZE).intValueExact()
+                * eastLng.subtract(westLng).divide(MAP_CELL_SIZE).intValueExact();
     }
 
     private static boolean validCellSpan(BigDecimal start, BigDecimal end, int lower, int upper) {
         return start.compareTo(BigDecimal.valueOf(lower)) >= 0 && end.compareTo(BigDecimal.valueOf(upper)) <= 0
-                && start.compareTo(end) < 0 && end.subtract(start).compareTo(MAX_POINT_SPAN) <= 0
+                && start.compareTo(end) < 0 && end.subtract(start).compareTo(MAX_CELL_SPAN) <= 0
                 && start.remainder(MAP_CELL_SIZE).signum() == 0 && end.remainder(MAP_CELL_SIZE).signum() == 0;
     }
 

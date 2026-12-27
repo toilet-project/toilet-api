@@ -1,6 +1,7 @@
 package com.example.toiletapi.toilet.controller;
 
 import com.example.toiletapi.toilet.dto.ToiletMapSearchResponse;
+import com.example.toiletapi.toilet.dto.ToiletMapCellBatch;
 import com.example.toiletapi.toilet.dto.ToiletDetailResponse;
 import com.example.toiletapi.toilet.service.ToiletService;
 import com.example.toiletapi.toilet.service.MapClusterSourceAuth;
@@ -53,6 +54,16 @@ public class ToiletController {
                     includeList, open24h, filterFlags);
         }
         return toiletService.getToiletsInBounds(southLat, northLat, westLng, eastLng, zoom, includeList, open24h);
+    }
+
+    @GetMapping(value = "/map-cell", params = "batch=true")
+    public ToiletMapCellBatch getMapCellBatch(
+            @RequestParam BigDecimal southLat,
+            @RequestParam BigDecimal northLat,
+            @RequestParam BigDecimal westLng,
+            @RequestParam BigDecimal eastLng
+    ) {
+        return toiletService.getMapCellBatch(southLat, northLat, westLng, eastLng);
     }
 
     @GetMapping("/map-cell")

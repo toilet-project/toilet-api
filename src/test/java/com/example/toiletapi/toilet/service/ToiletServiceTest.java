@@ -139,6 +139,48 @@ class ToiletServiceTest {
     }
 
     @Test
+    void sixCellBatchReadsOneCompactProjectionAndOnlyTranslatedNames() {
+        BigDecimal south = new BigDecimal("37.50"), north = new BigDecimal("37.60");
+        BigDecimal west = new BigDecimal("127.00"), east = new BigDecimal("127.15");
+        var row = mock(ToiletMarkerProjection.class);
+        when(row.getId()).thenReturn(101L);
+        when(row.getName()).thenReturn("문화원");
+        when(row.getLatitude()).thenReturn(north);
+        when(row.getLongitude()).thenReturn(west);
+        when(row.getFilterFlags()).thenReturn(127);
+        when(toiletRepository.findMarkerRowsByBounds(south, north, west, east)).thenReturn(List.of(row));
+        when(displayGroupRepository.assignmentsFor(List.of(101L))).thenReturn(Map.of(101L,
+                new ToiletDisplayGroupRepository.Assignment(7L, "문화원 앞", "Center entrance")));
+        when(translationService.currentMarkerNames(List.of(101L))).thenReturn(Map.of(101L, Map.of("en", "Center")));
+
+        var batch = toiletService.getMapCellBatch(south, north, west, east);
+        var marker = batch.toilets().getFirst();
+        assertEquals(1, batch.meta().totalCount());
+        assertEquals(7L, marker.displayGroupId());
+        assertEquals("Center entrance", marker.displayGroupTranslations().get("en"));
+        assertEquals("Center", marker.translations().get("en").name());
+        assertEquals(127, marker.filterFlags());
+        assertEquals(3, marker.filterSchema());
+        verify(toiletRepository).findMarkerRowsByBounds(south, north, west, east);
+        verify(displayGroupRepository).assignmentsFor(List.of(101L));
+        verify(translationService).currentMarkerNames(List.of(101L));
+        verifyNoMoreInteractions(toiletRepository, translationService, displayGroupRepository);
+        verifyNoInteractions(openingHoursService);
+    }
+
+    @Test
+    void compactCellLimitsRemainDistinctFromTheOptInBatch() {
+        BigDecimal south = new BigDecimal("37.50"), north = new BigDecimal("37.60");
+        BigDecimal west = new BigDecimal("127.00"), east = new BigDecimal("127.20");
+        assertThrows(IllegalArgumentException.class, () -> toiletService.getMapCellBatch(south, north, west, east));
+        assertThrows(IllegalArgumentException.class, () -> toiletService.getMapCellMarkers(
+                south, north, west, new BigDecimal("127.05")));
+        verifyNoInteractions(toiletRepository);
+        assertEquals(0, toiletService.getMapCellBatch(south, new BigDecimal("37.55"), west, east).meta().resultCount());
+        assertEquals(0, toiletService.getMapCellMarkers(south, new BigDecimal("37.52"), west, west).meta().resultCount());
+    }
+
+    @Test
     void cellPointsNeedOnlyOneBoundedProjectionIncludingOuterEdges() {
         BigDecimal south = new BigDecimal("39.80"), north = new BigDecimal("40");
         BigDecimal west = new BigDecimal("124"), east = new BigDecimal("124.2000");
@@ -169,6 +211,7 @@ class ToiletServiceTest {
     void cellPointsRejectUnboundedOrPartialCellsBeforeQuerying(
             BigDecimal south, BigDecimal north, BigDecimal west, BigDecimal east) {
         assertThrows(IllegalArgumentException.class, () -> toiletService.getMapCellPoints(south, north, west, east));
+        assertThrows(IllegalArgumentException.class, () -> toiletService.getMapCellBatch(south, north, west, east));
         verifyNoInteractions(toiletRepository);
     }
 
