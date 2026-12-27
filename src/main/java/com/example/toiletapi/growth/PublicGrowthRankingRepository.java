@@ -70,7 +70,7 @@ public final class PublicGrowthRankingRepository {
 
     private static final Pattern NAME = Pattern.compile("[\\p{L}\\p{M}\\p{N} _-]{2,30}");
 
-    static String nickname(String displayName) {
+    public static String nickname(String displayName) {
         if (displayName == null || displayName.codePoints().anyMatch(Character::isISOControl)) return "사용자";
         String name = displayName.trim();
         if (name.length() > 30 || !NAME.matcher(name).matches()

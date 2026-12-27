@@ -4,12 +4,15 @@ import com.example.toiletapi.auth.model.AppUser;
 import com.example.toiletapi.auth.model.UserStatus;
 import com.example.toiletapi.auth.repository.AppUserRepository;
 import com.example.toiletapi.global.time.KoreanTime;
+import com.example.toiletapi.growth.GrowthService;
+import com.example.toiletapi.growth.PublicGrowthRankingRepository;
 import com.example.toiletapi.policy.dto.*;
 import com.example.toiletapi.policy.model.*;
 import com.example.toiletapi.policy.repository.PolicyDocumentRepository;
 import com.example.toiletapi.policy.repository.UserPolicyConsentRepository;
 import java.util.*;
 import java.util.stream.Collectors;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -20,13 +23,16 @@ public class PolicyConsentService {
     private final PolicyDocumentRepository policyRepository;
     private final UserPolicyConsentRepository consentRepository;
     private final AppUserRepository userRepository;
+    private final boolean growthEnabled;
 
     public PolicyConsentService(PolicyDocumentRepository policyRepository,
                                 UserPolicyConsentRepository consentRepository,
-                                AppUserRepository userRepository) {
+                                AppUserRepository userRepository,
+                                @Value("${growth.enabled:false}") boolean growthEnabled) {
         this.policyRepository = policyRepository;
         this.consentRepository = consentRepository;
         this.userRepository = userRepository;
+        this.growthEnabled = growthEnabled;
     }
 
     @Transactional(readOnly = true)
@@ -71,7 +77,7 @@ public class PolicyConsentService {
                 .map(PolicyAgreementResponse::from)
                 .sorted(Comparator.comparing(agreement -> agreement.key().name()))
                 .toList();
-        boolean rankingMissing = rankingPolicy(current)
+        boolean rankingMissing = growthEnabled && rankingPolicy(current)
                 .map(policy -> !hasRankingConsent(activeConsents, policy)).orElse(false);
         return new PolicyConsentStatusResponse(!missing.isEmpty(), missing, agreed, rankingMissing);
     }
@@ -108,7 +114,14 @@ public class PolicyConsentService {
         var policies = currentPolicies();
         var active = consentRepository.findAllByUserIdAndWithdrawnAtIsNull(userId);
         if (!missingRequired(policies, active).isEmpty()) throw new PolicyConsentRequiredException();
-        var policy = rankingPolicy(policies).orElseThrow(() -> new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE));
+        // During a rollback, allow a previous participant to view and withdraw an existing
+        // choice. An inactive document can never authorize a new publication.
+        var policy = rankingPolicy(policies).or(() -> active.stream()
+                .filter(consent -> consent.getConsentSource() == ConsentSource.RANKING_SETTINGS)
+                .map(UserPolicyConsent::getPolicyDocument)
+                .filter(doc -> doc.getPolicyKey() == PolicyKey.RANKING_PUBLICATION && !doc.isActive())
+                .max(Comparator.comparing(PolicyDocument::getId)))
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE));
         return new RankingState(user, policy, active);
     }
 
@@ -120,11 +133,20 @@ public class PolicyConsentService {
 
     /** This is the only path that can grant ranking publication. Serialize it with account withdrawal. */
     @Transactional
-    public RankingPublicationResponse changeRanking(Long userId, long authVersion, boolean enabled, String version) {
+    public RankingPublicationResponse changeRanking(Long userId, long authVersion, boolean enabled, String version,
+                                                     String expectedUserId, String expectedNickname) {
+        if (!userId.toString().equals(expectedUserId)) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "로그인한 계정을 다시 확인해 주세요.");
+        }
         var state = rankingState(userId, authVersion, true);
         var policy = state.policy();
-        if (!policy.getVersion().equals(version)) {
+        if (!policy.getVersion().equals(version) || (enabled &&
+                !PublicGrowthRankingRepository.nickname(state.user().getDisplayName()).equals(expectedNickname))) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "공개 동의 내용을 다시 확인해 주세요.");
+        }
+        if (enabled && (!policy.isActive() || !growthEnabled
+                || policyRepository.countGrowthSnapshots(GrowthService.POLICY_VERSION) != 1)) {
+            throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE);
         }
         state.user().changeRankingPreference(enabled);
         if (!enabled) {

@@ -33,6 +33,8 @@ class AccountWithdrawalMySqlTest {
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM user_policy_consent", Integer.class)).isZero();
         assertThat(jdbc.queryForObject("SELECT required FROM policy_document WHERE policy_key='RANKING_PUBLICATION'",
                 Boolean.class)).isFalse();
+        assertThat(jdbc.queryForObject("SELECT active FROM policy_document WHERE policy_key='RANKING_PUBLICATION'",
+                Boolean.class)).isFalse();
         jdbc.update("INSERT INTO toilet(toilet_id) VALUES(1)");
         jdbc.update("INSERT INTO toilet_report(toilet_id,reporter_user_id,report_type,reason) VALUES(1,1,'OPEN_TIME_CORRECTION','제보')");
         assertThatThrownBy(() -> jdbc.update("DELETE FROM app_user WHERE user_id=1")).isInstanceOf(org.springframework.dao.DataIntegrityViolationException.class);

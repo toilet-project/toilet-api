@@ -41,12 +41,14 @@ public class PolicyController {
             HttpServletRequest request, @RequestBody Map<String, Object> choice) {
         AuthenticatedMutationBoundary.requireTrustedOriginOrBearer(request, jwt);
         // Never coerce strings or numeric flags to consent, or infer consent from a missing property.
-        if (choice.size() != 2 || !(choice.get("enabled") instanceof Boolean enabled)
-                || !(choice.get("version") instanceof String version) || version.isBlank() || version.length() > 20) {
-            throw new IllegalArgumentException("랭킹 공개 여부와 동의 버전을 확인해 주세요.");
+        if (choice.size() != 4 || !(choice.get("enabled") instanceof Boolean enabled)
+                || !(choice.get("version") instanceof String version) || version.isBlank() || version.length() > 20
+                || !(choice.get("expectedUserId") instanceof String expectedUserId)
+                || !(choice.get("expectedNickname") instanceof String expectedNickname)) {
+            throw new IllegalArgumentException("랭킹 공개 동의 정보를 확인해 주세요.");
         }
         return ResponseEntity.ok().cacheControl(CacheControl.noStore().cachePrivate())
-                .body(service.changeRanking(userId(jwt), authVersion(jwt), enabled, version));
+                .body(service.changeRanking(userId(jwt), authVersion(jwt), enabled, version, expectedUserId, expectedNickname));
     }
 
     private long authVersion(Jwt jwt) {

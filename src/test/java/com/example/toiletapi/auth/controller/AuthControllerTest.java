@@ -111,21 +111,25 @@ class AuthControllerTest {
         when(jwtDecoder.decode("ranking")).thenReturn(jwt);
         when(policyConsentService.ranking(7L, 3)).thenReturn(
                 new RankingPublicationResponse(true, false, "1.0", "/policies/privacy#ranking"));
-        when(policyConsentService.changeRanking(7L, 3, true, "1.0")).thenReturn(
+        when(policyConsentService.changeRanking(7L, 3, true, "1.0", "7", "토몽")).thenReturn(
                 new RankingPublicationResponse(true, true, "1.0", "/policies/privacy#ranking"));
         mockMvc.perform(get(path)).andExpect(status().isUnauthorized());
         mockMvc.perform(get(path).param("userId", "42").header("Authorization", "Bearer ranking"))
                 .andExpect(status().isOk()).andExpect(header().string("Cache-Control", org.hamcrest.Matchers.containsString("no-store")))
                 .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath("$.enabled").value(true))
                 .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath("$.agreed").value(false));
-        String body = "{\"enabled\":true,\"version\":\"1.0\"}";
+        String body = """
+                {"enabled":true,"version":"1.0","expectedUserId":"7","expectedNickname":"토몽"}
+                """;
         var cookie = new jakarta.servlet.http.Cookie("geupddong_access", "ranking");
         mockMvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put(path)
                 .contentType("application/json").content(body)).andExpect(status().isUnauthorized());
         mockMvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put(path)
                 .cookie(cookie).contentType("application/json").content(body)).andExpect(status().isForbidden());
-        for (String invalid : java.util.List.of("{}", "{\"enabled\":1,\"version\":\"1.0\"}",
-                "{\"enabled\":\"true\",\"version\":\"1.0\"}", "{\"enabled\":true}", "{\"version\":\"1.0\"}")) {
+        for (String invalid : java.util.List.of("{}", "{\"enabled\":true,\"version\":\"1.0\"}",
+                body.replace("true", "1"), body.replace("true", "\"true\""), body.replace("\"7\"", "7"),
+                body.replace("\"토몽\"", "null"), body.replace("expectedUserId", "userId"),
+                body.replace("expectedNickname", "nickname"))) {
             mockMvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put(path)
                     .header("Authorization", "Bearer ranking").contentType("application/json").content(invalid))
                     .andExpect(status().isBadRequest());
@@ -134,7 +138,7 @@ class AuthControllerTest {
                 .cookie(cookie).header("Origin", "https://geupddong.com").contentType("application/json").content(body))
                 .andExpect(status().isOk()).andExpect(header().string("Cache-Control", org.hamcrest.Matchers.containsString("no-store")))
                 .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath("$.agreed").value(true));
-        verify(policyConsentService).changeRanking(7L, 3, true, "1.0");
+        verify(policyConsentService).changeRanking(7L, 3, true, "1.0", "7", "토몽");
         verify(policyConsentService).ranking(7L, 3);
         org.mockito.Mockito.verifyNoMoreInteractions(policyConsentService);
     }
