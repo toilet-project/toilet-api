@@ -35,6 +35,7 @@ import org.springframework.security.oauth2.jwt.JwtDecoder;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.transaction.annotation.EnableTransactionManagement;
+import org.springframework.transaction.support.TransactionTemplate;
 
 @WebMvcTest(value = {AnnouncementController.class, AdminAnnouncementController.class}, properties = {
         "spring.security.oauth2.client.registration.google.client-id=test-google-client",
@@ -57,6 +58,7 @@ class AnnouncementTest {
     @Autowired MockMvc mvc;
     @Autowired JdbcTemplate jdbc;
     @Autowired AnnouncementService service;
+    @Autowired DataSourceTransactionManager transactions;
     @MockitoBean AuditLogService audit;
     @MockitoBean JwtDecoder decoder;
     @MockitoBean OAuthLoginSuccessHandler loginSuccess;
@@ -66,7 +68,8 @@ class AnnouncementTest {
     static class Storage {
         @Bean JdbcTemplate jdbcTemplate() {
             var db = new DriverManagerDataSource("jdbc:h2:mem:" + UUID.randomUUID() + ";MODE=MySQL;DB_CLOSE_DELAY=-1", "sa", "");
-            new ResourceDatabasePopulator(new ClassPathResource("db/migration/V47__home_announcements.sql")).execute(db);
+            new ResourceDatabasePopulator(new ClassPathResource("db/migration/V47__home_announcements.sql"),
+                    new ClassPathResource("db/migration/V50__announcement_revision.sql")).execute(db);
             var jdbc = new JdbcTemplate(db);
             jdbc.execute("CREATE TABLE app_user(user_id BIGINT PRIMARY KEY,status VARCHAR(30),auth_version BIGINT)");
             jdbc.execute("CREATE TABLE user_role(user_id BIGINT,role VARCHAR(30))");
@@ -80,6 +83,7 @@ class AnnouncementTest {
 
     @BeforeEach void setup() {
         jdbc.execute("TRUNCATE TABLE announcement RESTART IDENTITY");
+        jdbc.update("UPDATE announcement_revision SET revision = revision + 1");
         jdbc.update("DELETE FROM app_user");
         jdbc.update("DELETE FROM user_role");
         jdbc.update("INSERT INTO app_user VALUES (1,'ACTIVE',2)");
@@ -157,6 +161,14 @@ class AnnouncementTest {
         }
         var rows = service.recent();
         assertEquals(20, rows.size());
+        mvc.perform(get(PUBLIC).param("size", "4")).andExpect(status().isOk())
+                .andExpect(jsonPath("$.length()").value(4)).andExpect(header().string("Cache-Control", "no-store"));
+        mvc.perform(get(PUBLIC)).andExpect(status().isOk()).andExpect(jsonPath("$.length()").value(20));
+        for (String size : List.of("", "-1", "0", "21", "1.5")) {
+            mvc.perform(get(PUBLIC).param("size", size)).andExpect(status().isBadRequest());
+        }
+        mvc.perform(get(PUBLIC).param("size", "4", "5")).andExpect(status().isBadRequest());
+        mvc.perform(get(PUBLIC).param("q", "제목")).andExpect(status().isBadRequest());
         assertEquals(1, rows.getFirst().id());
         assertEquals(22, rows.get(1).id());
         mvc.perform(get(SEARCH)).andExpect(status().isOk())
@@ -239,6 +251,17 @@ class AnnouncementTest {
         var launch = new ResourceDatabasePopulator(new ClassPathResource("db/migration/V48__home_launch_announcement.sql"));
         var update = new ResourceDatabasePopulator(new ClassPathResource("db/migration/V49__retitle_home_launch_announcement.sql"));
         var db = jdbc.getDataSource();
+        // H2 rounds CURRENT_TIMESTAMP(6) independently of the JVM clock. Freeze public
+        // reads beyond the seed instant so a sub-millisecond rounding gap cannot hide it.
+        try (var time = mockStatic(KoreanTime.class)) {
+            var now = LocalDateTime.now(java.time.ZoneId.of("Asia/Seoul")).plusMinutes(1);
+            time.when(KoreanTime::now).thenReturn(now);
+            verifyLaunchMigration(launch, update, db);
+        }
+    }
+
+    private void verifyLaunchMigration(ResourceDatabasePopulator launch, ResourceDatabasePopulator update,
+                                       javax.sql.DataSource db) {
         launch.execute(db);
         launch.execute(db);
         var original = service.published(1);
@@ -278,10 +301,76 @@ class AnnouncementTest {
         verifyNoInteractions(audit);
     }
 
+    @Test void publicCacheIsInvalidatedAcrossInstancesOnCommittedEditsAndVisibilityChanges() {
+        var second = new AnnouncementService(jdbc, audit);
+        var read = new TransactionTemplate(transactions);
+        read.setReadOnly(true);
+        var admin = decoder.decode("ADMIN");
+        var first = new AnnouncementSearch(0, 8, "", null, null);
+        assertTrue(service.recent(4).isEmpty());
+        assertEquals(0, read.execute(status -> second.search(first)).totalElements());
+        var post = service.create(admin, new AnnouncementInput("안내", "본문", true, null));
+        assertEquals("안내", service.recent(4).getFirst().title());
+        var result = read.execute(status -> second.search(first));
+        assertEquals("안내", result.items().getFirst().title());
+        assertSame(result, read.execute(status -> second.search(first)));
+        assertThrows(UnsupportedOperationException.class, () -> result.items().clear());
+        var edited = service.update(admin, post.id(), new AnnouncementInput("수정", "본문", true, post.version()));
+        assertEquals("수정", service.recent(4).getFirst().title());
+        assertEquals("수정", read.execute(status -> second.search(first)).items().getFirst().title());
+        var hidden = service.update(admin, post.id(), new AnnouncementInput("수정", "본문", false, edited.version()));
+        assertTrue(service.recent(4).isEmpty());
+        assertEquals(0, read.execute(status -> second.search(first)).totalElements());
+        service.update(admin, post.id(), new AnnouncementInput("복원", "본문", true, hidden.version()));
+        assertEquals("복원", service.recent(4).getFirst().title());
+        assertEquals(1, read.execute(status -> second.search(first)).totalElements());
+    }
+
+    @Test void publicCacheExpiresAtNextPublicationOrTenMinutesAndSkipsFilters() {
+        var start = LocalDateTime.of(2026, 1, 1, 10, 0);
+        var first = new AnnouncementSearch(0, 8, "", null, null);
+        var filtered = new AnnouncementSearch(0, 8, "공개", null, null);
+        jdbc.update("INSERT INTO announcement (title, content, visible, published_at, updated_at) VALUES (?,?,?,?,?)",
+                "공개", "본문", true, start.plusMinutes(1), start);
+        try (var time = mockStatic(KoreanTime.class)) {
+            time.when(KoreanTime::now).thenReturn(start);
+            assertTrue(service.recent(4).isEmpty());
+            assertEquals(0, service.search(first).totalElements());
+            time.when(KoreanTime::now).thenReturn(start.plusMinutes(1));
+            var page = service.search(first);
+            var home = service.recent(4);
+            assertEquals(1, page.totalElements());
+            assertEquals(1, home.size());
+            time.when(KoreanTime::now).thenReturn(start.plusMinutes(10));
+            assertSame(page, service.search(first));
+            assertSame(home, service.recent(4));
+            assertNotSame(service.search(filtered), service.search(filtered));
+            assertNotSame(service.published(1), service.published(1));
+            time.when(KoreanTime::now).thenReturn(start.plusMinutes(11));
+            assertNotSame(page, service.search(first));
+            assertNotSame(home, service.recent(4));
+        }
+    }
+
+    @Test void uncommittedReadCannotPollutePublicCacheOrInvalidateItOnRollback() {
+        var first = new AnnouncementSearch(0, 8, "", null, null);
+        var empty = service.search(first);
+        new TransactionTemplate(transactions).executeWithoutResult(status -> {
+            service.create(decoder.decode("ADMIN"), new AnnouncementInput("임시", "내용", true, null));
+            assertEquals(1, service.search(first).totalElements());
+            assertEquals(1, service.recent(4).size());
+            status.setRollbackOnly();
+        });
+        assertSame(empty, service.search(first));
+        assertTrue(service.recent(4).isEmpty());
+    }
+
     @Test void auditFailureRollsBackWrite() {
+        var revision = jdbc.queryForObject("SELECT revision FROM announcement_revision", Long.class);
         doThrow(new IllegalStateException("audit unavailable")).when(audit).record(anyLong(), any(), any(), anyLong(), anyMap());
         assertThrows(IllegalStateException.class, () -> service.create(decoder.decode("ADMIN"),
                 new AnnouncementInput("신규", "내용", true, null)));
         assertTrue(service.recent().isEmpty());
+        assertEquals(revision, jdbc.queryForObject("SELECT revision FROM announcement_revision", Long.class));
     }
 }

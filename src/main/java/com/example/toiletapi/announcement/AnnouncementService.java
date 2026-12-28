@@ -25,10 +25,14 @@ import org.springframework.web.server.ResponseStatusException;
 public class AnnouncementService {
     private final JdbcTemplate jdbc;
     private final AuditLogService audit;
+    private final AnnouncementCache<List<Summary>> recent;
+    private final AnnouncementCache<Page> firstPage;
 
     public AnnouncementService(JdbcTemplate jdbc, AuditLogService audit) {
         this.jdbc = jdbc;
         this.audit = audit;
+        this.recent = new AnnouncementCache<>(jdbc);
+        this.firstPage = new AnnouncementCache<>(jdbc);
     }
 
     public record Summary(long id, String title, OffsetDateTime publishedAt) { }
@@ -48,15 +52,27 @@ public class AnnouncementService {
         return new Summary(rs.getLong("announcement_id"), rs.getString("title"), time(rs, "published_at"));
     }
 
+    @Transactional(readOnly = true)
     public List<Summary> recent() {
-        return jdbc.query(SUMMARY + PUBLIC + NEWEST + " LIMIT 20", AnnouncementService::summary, KoreanTime.now());
+        return recent(20);
+    }
+
+    @Transactional(readOnly = true)
+    public List<Summary> recent(int size) {
+        return recent.get(size, now -> List.copyOf(jdbc.query(SUMMARY + PUBLIC + NEWEST + " LIMIT ?",
+                AnnouncementService::summary, now, size)));
     }
 
     @Transactional(readOnly = true)
     public Page search(AnnouncementSearch query) {
+        if (query.firstPage()) return firstPage.get(query.size(), now -> search(query, now));
+        return search(query, KoreanTime.now());
+    }
+
+    private Page search(AnnouncementSearch query, LocalDateTime now) {
         String where = PUBLIC;
         List<Object> args = new ArrayList<>();
-        args.add(KoreanTime.now());
+        args.add(now);
         // DATETIME(6) stores Korean local time. Keep the date column available to the index.
         if (query.from() != null) {
             where += " AND published_at >= ?";
@@ -79,7 +95,7 @@ public class AnnouncementService {
         args.add(query.size());
         args.add(offset);
         var items = jdbc.query(SUMMARY + where + NEWEST + " LIMIT ? OFFSET ?", AnnouncementService::summary, args.toArray());
-        return new Page(items, query.page(), query.size(), total, pages);
+        return new Page(List.copyOf(items), query.page(), query.size(), total, pages);
     }
 
     public Detail published(long id) {
@@ -126,6 +142,7 @@ public class AnnouncementService {
             return statement;
         }, keys);
         long id = Objects.requireNonNull(keys.getKey()).longValue();
+        advanceRevision();
         audit.record(actor, AuditAction.ANNOUNCEMENT_CREATED, "ANNOUNCEMENT", id, Map.of("visible", input.visible()));
         return find(id);
     }
@@ -145,9 +162,17 @@ public class AnnouncementService {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "다른 관리자가 수정한 공지입니다. 새로 확인해 주세요.");
         }
         var saved = find(id);
+        advanceRevision();
         audit.record(actor, AuditAction.ANNOUNCEMENT_UPDATED, "ANNOUNCEMENT", id,
                 Map.of("visible", saved.visible(), "version", saved.version()));
         return saved;
+    }
+
+    // Same transaction as the post and audit. Other instances see the new revision only after commit.
+    private void advanceRevision() {
+        if (jdbc.update("UPDATE announcement_revision SET revision = revision + 1 WHERE singleton_id = 1") != 1) {
+            throw new IllegalStateException("공지사항 변경 상태를 저장하지 못했습니다.");
+        }
     }
 
     private AdminDetail find(long id) {

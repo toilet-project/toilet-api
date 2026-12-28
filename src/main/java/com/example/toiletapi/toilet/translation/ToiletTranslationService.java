@@ -44,6 +44,24 @@ public class ToiletTranslationService {
         return Map.copyOf(grouped);
     }
 
+    public record PublicMarker(String name, Map<String, String> translations) {}
+
+    /** One live read for the current public subset of an aggregate (at most 30 IDs). */
+    public Map<Long, PublicMarker> currentPublicMarkers(String code, Collection<Long> ids) {
+        Map<Long, PublicMarker> markers = new LinkedHashMap<>();
+        for (var row : repository.findPublicDistrictNames(code, ids)) {
+            if (row.name() == null || row.name().isBlank()) continue;
+            var marker = markers.computeIfAbsent(row.id(), ignored -> new PublicMarker(row.name(), new LinkedHashMap<>()));
+            // A rename may predate the corresponding translation sync. Fall back to the current Korean name.
+            if (row.name().equals(row.sourceName()) && row.locale() != null
+                    && row.translation() != null && !row.translation().isBlank()) {
+                marker.translations().put(row.locale(), row.translation());
+            }
+        }
+        markers.replaceAll((id, marker) -> new PublicMarker(marker.name(), Map.copyOf(marker.translations())));
+        return Map.copyOf(markers);
+    }
+
     public Map<Long, Map<String, String>> currentMarkerNames(Collection<Long> toiletIds) {
         Map<Long, Map<String, String>> grouped = new LinkedHashMap<>();
         for (var text : repository.findCurrentMarkerNames(toiletIds)) {

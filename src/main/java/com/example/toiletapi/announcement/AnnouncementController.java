@@ -20,8 +20,8 @@ public class AnnouncementController {
     }
 
     @GetMapping
-    public ResponseEntity<List<AnnouncementService.Summary>> recent() {
-        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(service.recent());
+    public ResponseEntity<List<AnnouncementService.Summary>> recent(@RequestParam MultiValueMap<String, String> params) {
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(service.recent(AnnouncementSearch.recentSize(params)));
     }
 
     @GetMapping("/search")
