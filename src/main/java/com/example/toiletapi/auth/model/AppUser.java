@@ -14,9 +14,14 @@ public class AppUser {
     @Column(name = "user_id") private Long id;
     @Enumerated(EnumType.STRING) @Column(nullable = false, length = 20) private UserStatus status = UserStatus.PENDING_CONSENT;
     @Column(name = "display_name", length = 100) private String displayName;
+    @Column(name = "ranking_enabled", nullable = false) private boolean rankingEnabled = true;
     @Column(length = 255) private String email;
+    @Column(name = "email_ciphertext", length = 2048) private String emailCiphertext;
+    @Column(name = "email_lookup_hash", length = 64) private String emailLookupHash;
+    @Column(name = "email_masked", length = 320) private String emailMasked;
     @Column(name = "email_verified", nullable = false) private boolean emailVerified;
     @Column(name = "last_login_at") private LocalDateTime lastLoginAt;
+    @Column(name = "auth_version", nullable = false) private long authVersion;
     @Column(name = "created_at", nullable = false, updatable = false) private LocalDateTime createdAt;
     @Column(name = "updated_at", nullable = false) private LocalDateTime updatedAt;
     @PrePersist void onCreate() { var now = KoreanTime.now(); createdAt = now; updatedAt = now; }
@@ -50,10 +55,36 @@ public class AppUser {
         this.displayName = displayName;
     }
 
+    public void changeRankingPreference(boolean enabled) {
+        this.rankingEnabled = enabled;
+    }
+
+    public String getMaskedEmail() {
+        return email != null ? com.example.toiletapi.auth.privacy.EmailMask.mask(email) : emailMasked;
+    }
+
+    public void protectEmail(String ciphertext, String lookupHash, String masked) {
+        this.emailCiphertext = ciphertext;
+        this.emailLookupHash = lookupHash;
+        this.emailMasked = masked;
+        this.email = null;
+    }
+
     public void withdraw() {
         status = UserStatus.WITHDRAWN;
         displayName = "탈퇴한 사용자";
         email = null;
+        emailCiphertext = null;
+        emailLookupHash = null;
+        emailMasked = null;
         emailVerified = false;
+        lastLoginAt = null;
+        authVersion++;
+    }
+
+    public void restore(String nickname) {
+        status = UserStatus.PENDING_CONSENT;
+        displayName = nickname == null || nickname.isBlank() ? "급똥 사용자" : nickname;
+        authVersion++;
     }
 }

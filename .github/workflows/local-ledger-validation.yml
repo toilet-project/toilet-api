@@ -1,0 +1,39 @@
+name: Local ledger preparation validation
+on:
+  pull_request:
+    branches: [main, develop]
+  push:
+    branches: [feature/local-erasure-ledger, feature/retirement-history-compatibility]
+permissions:
+  contents: read
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Local preparation config and candidate generation
+        run: node --test scripts/prepare-account-lifecycle.test.mjs scripts/prepare-local-ledger.test.mjs scripts/render-local-deployment.test.mjs scripts/render-maintenance-deployment.test.mjs scripts/us-ledger-preparation.test.mjs scripts/prepare-local-resume.test.mjs
+      - name: Require isolated Docker for full regression
+        # Includes real Linux atomic replace/fsync/rollback fixtures, with synthetic files only.
+        run: |
+          python3 -B -m unittest discover -s scripts -p test_account_resume_transition.py
+          docker info > /dev/null
+      - name: Offline fixtures and package only
+        run: |
+          chmod +x gradlew
+          ./gradlew test bootJar --no-daemon --console=plain
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: local-ledger-test-results
+          path: build/test-results/test

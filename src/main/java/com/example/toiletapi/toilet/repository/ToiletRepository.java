@@ -38,11 +38,84 @@ public interface ToiletRepository extends JpaRepository<Toilet, Long> {
      * @param eastLng 최동단 경도
      * @return 지도 영역 안의 화장실 목록
      */
+    @Query("select t from Toilet t where t.visibilityStatus='VISIBLE' and t.latitude between :southLat and :northLat and t.longitude between :westLng and :eastLng")
     List<Toilet> findByLatitudeBetweenAndLongitudeBetween(
             BigDecimal southLat,
             BigDecimal northLat,
             BigDecimal westLng,
             BigDecimal eastLng
+    );
+
+    @Query(value = "SELECT t.toilet_id AS id, t.name AS name, t.toilet_type AS toiletType, "
+            + "t.latitude AS latitude, t.longitude AS longitude, " + MapFilterSql.FLAGS + " AS filterFlags "
+            + MapFilterSql.FROM + MapFilterSql.BOUNDS, nativeQuery = true)
+    List<ToiletMarkerProjection> findMarkerRowsByBounds(
+            @Param("southLat") BigDecimal southLat,
+            @Param("northLat") BigDecimal northLat,
+            @Param("westLng") BigDecimal westLng,
+            @Param("eastLng") BigDecimal eastLng
+    );
+
+    @Query(value = """
+            SELECT latitude AS latitude, longitude AS longitude
+            FROM toilet
+            WHERE visibility_status='VISIBLE'
+              AND latitude BETWEEN 32 AND 40
+              AND longitude BETWEEN 124 AND 132
+            ORDER BY toilet_id
+            """, nativeQuery = true)
+    List<ToiletClusterPointProjection> findPublicClusterPoints();
+
+    @Query(value = MapFilterSql.POINTS + MapFilterSql.BOUNDS, nativeQuery = true)
+    List<ToiletFilterPointProjection> findMapCellPoints(
+            @Param("southLat") BigDecimal southLat,
+            @Param("northLat") BigDecimal northLat,
+            @Param("westLng") BigDecimal westLng,
+            @Param("eastLng") BigDecimal eastLng
+    );
+
+    @Query(value = MapFilterSql.PUBLIC_POINTS, nativeQuery = true)
+    List<ToiletFilterPointProjection> findPublicFilterPoints();
+
+    @Query(value = "SELECT t.toilet_id AS id, " + MapFilterSql.FLAGS + " AS filterFlags "
+            + MapFilterSql.FROM + " WHERE t.visibility_status='VISIBLE' AND t.toilet_id IN (:ids)", nativeQuery = true)
+    List<ToiletFilterFlagsProjection> findFilterFlagsByIds(@Param("ids") List<Long> ids);
+
+    @Query(value = "SELECT t.* " + MapFilterSql.FROM + MapFilterSql.BOUNDS + MapFilterSql.REQUIRED_FLAGS,
+            nativeQuery = true)
+    List<Toilet> findFilteredByBounds(
+            @Param("southLat") BigDecimal southLat,
+            @Param("northLat") BigDecimal northLat,
+            @Param("westLng") BigDecimal westLng,
+            @Param("eastLng") BigDecimal eastLng,
+            @Param("filterFlags") int filterFlags);
+
+    @Query(value = "SELECT AVG(t.latitude) AS latitude, AVG(t.longitude) AS longitude, COUNT(*) AS toiletCount "
+            + MapFilterSql.FROM + MapFilterSql.BOUNDS + MapFilterSql.REQUIRED_FLAGS
+            + " GROUP BY FLOOR(t.latitude / :gridSize), FLOOR(t.longitude / :gridSize)", nativeQuery = true)
+    List<ToiletClusterProjection> findFilteredClustersByBounds(
+            @Param("southLat") BigDecimal southLat,
+            @Param("northLat") BigDecimal northLat,
+            @Param("westLng") BigDecimal westLng,
+            @Param("eastLng") BigDecimal eastLng,
+            @Param("gridSize") BigDecimal gridSize,
+            @Param("filterFlags") int filterFlags);
+
+    @Query(value = """
+            SELECT t.* FROM toilet t
+            JOIN toilet_opening_hours oh ON oh.toilet_id=t.toilet_id
+            WHERE t.visibility_status='VISIBLE'
+              AND oh.is_open_24h=TRUE
+              AND oh.normalization_status IN ('PARSED','CONFIRMED')
+              AND oh.source_changed=FALSE
+              AND t.latitude BETWEEN :southLat AND :northLat
+              AND t.longitude BETWEEN :westLng AND :eastLng
+            """, nativeQuery = true)
+    List<Toilet> findOpen24hByBounds(
+            @Param("southLat") BigDecimal southLat,
+            @Param("northLat") BigDecimal northLat,
+            @Param("westLng") BigDecimal westLng,
+            @Param("eastLng") BigDecimal eastLng
     );
 
     /**
@@ -67,11 +140,33 @@ public interface ToiletRepository extends JpaRepository<Toilet, Long> {
                    AVG(longitude) AS longitude,
                    COUNT(*) AS toiletCount
             FROM toilet
-            WHERE latitude BETWEEN :southLat AND :northLat
+            WHERE visibility_status='VISIBLE' AND latitude BETWEEN :southLat AND :northLat
               AND longitude BETWEEN :westLng AND :eastLng
             GROUP BY FLOOR(latitude / :gridSize), FLOOR(longitude / :gridSize)
             """, nativeQuery = true)
     List<ToiletClusterProjection> findClustersByBounds(
+            @Param("southLat") BigDecimal southLat,
+            @Param("northLat") BigDecimal northLat,
+            @Param("westLng") BigDecimal westLng,
+            @Param("eastLng") BigDecimal eastLng,
+            @Param("gridSize") BigDecimal gridSize
+    );
+
+    @Query(value = """
+            SELECT AVG(t.latitude) AS latitude,
+                   AVG(t.longitude) AS longitude,
+                   COUNT(*) AS toiletCount
+            FROM toilet t
+            JOIN toilet_opening_hours oh ON oh.toilet_id=t.toilet_id
+            WHERE t.visibility_status='VISIBLE'
+              AND oh.is_open_24h=TRUE
+              AND oh.normalization_status IN ('PARSED','CONFIRMED')
+              AND oh.source_changed=FALSE
+              AND t.latitude BETWEEN :southLat AND :northLat
+              AND t.longitude BETWEEN :westLng AND :eastLng
+            GROUP BY FLOOR(t.latitude / :gridSize), FLOOR(t.longitude / :gridSize)
+            """, nativeQuery = true)
+    List<ToiletClusterProjection> findOpen24hClustersByBounds(
             @Param("southLat") BigDecimal southLat,
             @Param("northLat") BigDecimal northLat,
             @Param("westLng") BigDecimal westLng,

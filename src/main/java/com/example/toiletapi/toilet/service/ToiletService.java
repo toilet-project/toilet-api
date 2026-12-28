@@ -5,10 +5,19 @@ import com.example.toiletapi.toilet.dto.ToiletDetailResponse;
 import com.example.toiletapi.toilet.dto.ToiletRegionResponse;
 import com.example.toiletapi.toilet.dto.ToiletMapSearchResponse;
 import com.example.toiletapi.toilet.dto.ToiletMapResponse;
+import com.example.toiletapi.toilet.dto.ToiletMapCellBatch;
+import com.example.toiletapi.toilet.dto.OpeningHoursResponse;
+import com.example.toiletapi.toilet.dto.ToiletTranslationResponse;
 import com.example.toiletapi.global.exception.ToiletNotFoundException;
+import com.example.toiletapi.quality.repository.ToiletDisplayGroupRepository;
+import com.example.toiletapi.toilet.openinghours.OpeningHoursService;
+import com.example.toiletapi.toilet.repository.ToiletFilterPointProjection;
+import com.example.toiletapi.toilet.repository.ToiletMarkerProjection;
 import com.example.toiletapi.toilet.repository.ToiletRepository;
+import com.example.toiletapi.toilet.translation.ToiletTranslationService;
 import java.math.BigDecimal;
 import java.util.List;
+import java.util.Map;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -24,8 +33,14 @@ public class ToiletService {
     private static final int MIN_KAKAO_MAP_LEVEL = 1;
     private static final int MAX_KAKAO_MAP_LEVEL = 14;
     private static final int CLUSTER_MIN_ZOOM_LEVEL = 10;
+    private static final BigDecimal MAP_CELL_SIZE = new BigDecimal("0.05");
+    private static final BigDecimal MAX_CELL_SPAN = MAP_CELL_SIZE.multiply(BigDecimal.valueOf(4));
+    private static final int MAX_NAMED_CELLS = 6;
 
     private final ToiletRepository toiletRepository;
+    private final ToiletDisplayGroupRepository displayGroupRepository;
+    private final OpeningHoursService openingHoursService;
+    private final ToiletTranslationService translationService;
 
     /**
      * 지도 화면의 경계 안에 있는 화장실 마커 정보를 조회합니다.
@@ -44,17 +59,42 @@ public class ToiletService {
             Integer zoom,
             boolean includeList
     ) {
+        return getToiletsInBounds(southLat, northLat, westLng, eastLng, zoom, includeList, false);
+    }
+
+    public ToiletMapSearchResponse getToiletsInBounds(
+            BigDecimal southLat,
+            BigDecimal northLat,
+            BigDecimal westLng,
+            BigDecimal eastLng,
+            Integer zoom,
+            boolean includeList,
+            boolean open24h
+    ) {
+        return getToiletsInBounds(southLat, northLat, westLng, eastLng, zoom, includeList, open24h, 0);
+    }
+
+    public ToiletMapSearchResponse getToiletsInBounds(
+            BigDecimal southLat, BigDecimal northLat, BigDecimal westLng, BigDecimal eastLng,
+            Integer zoom, boolean includeList, boolean open24h, int filterFlags
+    ) {
+        if (filterFlags < 0 || filterFlags > 127) {
+            throw new IllegalArgumentException("지도 필터 값은 0부터 127 사이여야 합니다.");
+        }
+        int requiredFlags = filterFlags | (open24h ? 1 : 0);
         int mapLevel = normalizeMapLevel(zoom);
         validateBounds(southLat, northLat, westLng, eastLng, mapLevel);
 
         if (mapLevel >= CLUSTER_MIN_ZOOM_LEVEL && !includeList) {
-            List<ToiletClusterResponse> clusters = toiletRepository.findClustersByBounds(
-                            southLat,
-                            northLat,
-                            westLng,
-                            eastLng,
-                            resolveGridSize(mapLevel)
-                    )
+            var projections = requiredFlags > 1
+                    ? toiletRepository.findFilteredClustersByBounds(southLat, northLat, westLng, eastLng,
+                            resolveGridSize(mapLevel), requiredFlags)
+                    : requiredFlags == 1
+                    ? toiletRepository.findOpen24hClustersByBounds(southLat, northLat, westLng, eastLng,
+                            resolveGridSize(mapLevel))
+                    : toiletRepository.findClustersByBounds(southLat, northLat, westLng, eastLng,
+                            resolveGridSize(mapLevel));
+            List<ToiletClusterResponse> clusters = projections
                     .stream()
                     .map(ToiletClusterResponse::from)
                     .toList();
@@ -62,14 +102,135 @@ public class ToiletService {
             return ToiletMapSearchResponse.clusters(mapLevel, clusters);
         }
 
-        List<ToiletMapResponse> markers = toiletRepository.findByLatitudeBetweenAndLongitudeBetween(
-                        southLat, northLat, westLng, eastLng
-                )
+        var toilets = requiredFlags > 1
+                ? toiletRepository.findFilteredByBounds(southLat, northLat, westLng, eastLng, requiredFlags)
+                : requiredFlags == 1
+                ? toiletRepository.findOpen24hByBounds(southLat, northLat, westLng, eastLng)
+                : toiletRepository.findByLatitudeBetweenAndLongitudeBetween(southLat, northLat, westLng, eastLng);
+        var toiletIds = toilets.stream().map(toilet -> toilet.getId()).toList();
+        var flags = toiletIds.isEmpty() ? Map.<Long, Integer>of()
+                : toiletRepository.findFilterFlagsByIds(toiletIds).stream().collect(java.util.stream.Collectors.toMap(
+                        row -> row.getId(), row -> row.getFilterFlags()));
+        if (!flags.keySet().containsAll(toiletIds)) {
+            // Missing metadata is not proof that a facility lacks an amenity. Never publish/cache guessed zeros.
+            throw new IllegalStateException("지도 필터 정보가 완전하지 않습니다. 다시 조회해 주세요.");
+        }
+        var displayGroups = displayGroupRepository.assignmentsFor(toiletIds);
+        var translations = translationService.currentTranslations(toiletIds);
+        List<ToiletMapResponse> markers = toilets
                 .stream()
-                .map(ToiletMapResponse::from)
+                .map(toilet -> {
+                    var assignment = displayGroups.get(toilet.getId());
+                    return ToiletMapResponse.from(
+                            toilet,
+                            assignment == null ? null : assignment.groupId(),
+                            assignment == null ? null : assignment.displayName(),
+                            assignment == null ? Map.of() : assignment.translations(),
+                            responseTranslations(translations.get(toilet.getId())),
+                            flags.get(toilet.getId())
+                    );
+                })
                 .toList();
 
         return ToiletMapSearchResponse.markers(mapLevel, markers);
+    }
+
+    /** Compact marker read used only on a shared, fixed map cell cache miss. */
+    public ToiletMapSearchResponse getMapCellMarkers(
+            BigDecimal southLat, BigDecimal northLat, BigDecimal westLng, BigDecimal eastLng
+    ) {
+        validateBounds(southLat, northLat, westLng, eastLng, 8);
+        if (southLat.compareTo(new BigDecimal("32")) < 0 || northLat.compareTo(new BigDecimal("40")) > 0
+                || westLng.compareTo(new BigDecimal("124")) < 0 || eastLng.compareTo(new BigDecimal("132")) > 0
+                || northLat.subtract(southLat).compareTo(MAP_CELL_SIZE) > 0
+                || eastLng.subtract(westLng).compareTo(MAP_CELL_SIZE) > 0) {
+            throw new IllegalArgumentException("지도 셀 영역이 허용 범위를 벗어났습니다.");
+        }
+        var markers = readCellMarkers(southLat, northLat, westLng, eastLng, (row, assignment, names) -> {
+            var translations = names.entrySet().stream()
+                    .collect(java.util.stream.Collectors.toUnmodifiableMap(
+                            Map.Entry::getKey,
+                            entry -> new ToiletTranslationResponse(entry.getValue(), null, null)));
+            return new ToiletMapResponse(row.getId(), row.getName(), row.getToiletType(),
+                    row.getLatitude().doubleValue(), row.getLongitude().doubleValue(),
+                    assignment == null ? null : assignment.groupId(),
+                    assignment == null ? null : assignment.displayName(),
+                    assignment == null ? Map.of() : assignment.translations(), translations, row.getFilterFlags());
+        });
+        return ToiletMapSearchResponse.markers(8, markers);
+    }
+
+    public ToiletMapCellBatch getMapCellBatch(
+            BigDecimal southLat, BigDecimal northLat, BigDecimal westLng, BigDecimal eastLng
+    ) {
+        int count = cellCount(southLat, northLat, westLng, eastLng);
+        if (count > MAX_NAMED_CELLS) {
+            throw new IllegalArgumentException("이름이 포함된 지도 마커는 한 번에 최대 6칸까지 조회할 수 있습니다.");
+        }
+        return ToiletMapCellBatch.of(readCellMarkers(southLat, northLat, westLng, eastLng, (row, group, names) -> {
+            var translations = names.entrySet().stream().collect(java.util.stream.Collectors.toUnmodifiableMap(
+                    Map.Entry::getKey, entry -> new ToiletMapCellBatch.Translation(entry.getValue())));
+            return new ToiletMapCellBatch.Marker(row.getId(), row.getName(), row.getToiletType(),
+                    row.getLatitude().doubleValue(), row.getLongitude().doubleValue(),
+                    group == null ? null : group.groupId(), group == null ? null : group.displayName(),
+                    group == null ? Map.of() : group.translations(), translations, row.getFilterFlags(), 3);
+        }));
+    }
+
+    @FunctionalInterface
+    private interface MarkerMapper<T> {
+        T map(ToiletMarkerProjection row, ToiletDisplayGroupRepository.Assignment group, Map<String, String> names);
+    }
+
+    private <T> List<T> readCellMarkers(BigDecimal southLat, BigDecimal northLat, BigDecimal westLng,
+                                       BigDecimal eastLng, MarkerMapper<T> mapper) {
+        var rows = toiletRepository.findMarkerRowsByBounds(southLat, northLat, westLng, eastLng);
+        var ids = rows.stream().map(ToiletMarkerProjection::getId).toList();
+        var groups = displayGroupRepository.assignmentsFor(ids);
+        var names = translationService.currentMarkerNames(ids);
+        return rows.stream().map(row -> mapper.map(row, groups.get(row.getId()),
+                names.getOrDefault(row.getId(), Map.of()))).toList();
+    }
+
+    /** Up to four complete cells per axis, including points on shared boundaries. */
+    public List<double[]> getMapCellPoints(
+            BigDecimal southLat, BigDecimal northLat, BigDecimal westLng, BigDecimal eastLng
+    ) {
+        cellCount(southLat, northLat, westLng, eastLng);
+        return filterPoints(toiletRepository.findMapCellPoints(southLat, northLat, westLng, eastLng));
+    }
+
+    private static int cellCount(BigDecimal southLat, BigDecimal northLat, BigDecimal westLng, BigDecimal eastLng) {
+        if (!validCellSpan(southLat, northLat, 32, 40) || !validCellSpan(westLng, eastLng, 124, 132)) {
+            throw new IllegalArgumentException("지도 좌표는 0.05도 격자에 맞춰 가로와 세로 각각 1~4칸까지 조회할 수 있습니다.");
+        }
+        return northLat.subtract(southLat).divide(MAP_CELL_SIZE).intValueExact()
+                * eastLng.subtract(westLng).divide(MAP_CELL_SIZE).intValueExact();
+    }
+
+    private static boolean validCellSpan(BigDecimal start, BigDecimal end, int lower, int upper) {
+        return start.compareTo(BigDecimal.valueOf(lower)) >= 0 && end.compareTo(BigDecimal.valueOf(upper)) <= 0
+                && start.compareTo(end) < 0 && end.subtract(start).compareTo(MAX_CELL_SPAN) <= 0
+                && start.remainder(MAP_CELL_SIZE).signum() == 0 && end.remainder(MAP_CELL_SIZE).signum() == 0;
+    }
+
+    /** A compact, unlocalized source for the shared edge cluster snapshot. */
+    public List<double[]> getPublicClusterPoints() {
+        return toiletRepository.findPublicClusterPoints().stream()
+                .map(row -> new double[] { row.getLatitude().doubleValue(), row.getLongitude().doubleValue() })
+                .toList();
+    }
+
+    /** Versioned compact public metadata; liked IDs and member data never enter the shared snapshot. */
+    public List<double[]> getPublicFilterPoints() {
+        return filterPoints(toiletRepository.findPublicFilterPoints());
+    }
+
+    private static List<double[]> filterPoints(List<ToiletFilterPointProjection> points) {
+        return points.stream()
+                .map(row -> new double[] { row.getId(), row.getLatitude().doubleValue(),
+                        row.getLongitude().doubleValue(), row.getFilterFlags() })
+                .toList();
     }
 
     /**
@@ -80,9 +241,22 @@ public class ToiletService {
      */
     public ToiletDetailResponse getToiletDetail(Long toiletId) {
         return toiletRepository.findById(toiletId)
+                .filter(com.example.toiletapi.toilet.model.Toilet::isPubliclyVisible)
                 .map(toilet -> ToiletDetailResponse.from(toilet,
-                        toiletRepository.findCurrentRegion(toiletId).map(ToiletRegionResponse::from).orElse(null)))
+                        toiletRepository.findCurrentRegion(toiletId).map(ToiletRegionResponse::from).orElse(null),
+                        openingHoursService.find(toiletId).map(OpeningHoursResponse::from).orElse(null),
+                        responseTranslations(translationService.currentTranslations(List.of(toiletId)).get(toiletId))))
                 .orElseThrow(() -> new ToiletNotFoundException(toiletId));
+    }
+
+    private Map<String, ToiletTranslationResponse> responseTranslations(
+            Map<String, com.example.toiletapi.toilet.translation.ToiletTranslationModels.Text> translations
+    ) {
+        if (translations == null || translations.isEmpty()) return Map.of();
+        return translations.entrySet().stream().collect(java.util.stream.Collectors.toUnmodifiableMap(
+                Map.Entry::getKey,
+                entry -> ToiletTranslationResponse.from(entry.getValue())
+        ));
     }
 
     private void validateBounds(

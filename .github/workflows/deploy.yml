@@ -1,3 +1,4 @@
+# Production deployment runs only for the explicitly approved commit SHA; account actions remain disabled.
 name: Toilet API CI/CD Pipeline
 
 on:
@@ -13,6 +14,10 @@ concurrency:
 
 jobs:
   build-and-deploy:
+    if: >-
+      github.repository == 'toilet-project/toilet-api' &&
+      vars.ACCOUNT_LIFECYCLE_DEPLOYMENT_APPROVED == 'true' &&
+      vars.ACCOUNT_LIFECYCLE_DEPLOYMENT_APPROVED_SHA == github.sha
     runs-on: ubuntu-latest
 
     steps:
@@ -28,9 +33,36 @@ jobs:
         env:
           CACHE_ENABLED: ${{ vars.WEB_CACHE_REVALIDATION_ENABLED || 'false' }}
           CACHE_ORIGIN: ${{ vars.WEB_CACHE_ORIGIN }}
+          CACHE_CONTRACT_VERSION: ${{ vars.WEB_CACHE_CONTRACT_VERSION || '1' }}
           CACHE_SECRET_NAME: ${{ vars.WEB_CACHE_ORIGIN == 'https://geupddong.com' && 'WEB_CACHE_PRODUCTION_REVALIDATION_SECRET' || 'WEB_CACHE_REVALIDATION_SECRET' }}
           CACHE_SECRET: ${{ secrets[vars.WEB_CACHE_ORIGIN == 'https://geupddong.com' && 'WEB_CACHE_PRODUCTION_REVALIDATION_SECRET' || 'WEB_CACHE_REVALIDATION_SECRET'] }}
         run: node scripts/check-web-cache-deployment.mjs
+
+      - name: Validate and prepare paused account lifecycle configuration
+        id: lifecycle
+        env:
+          ACCOUNT_LIFECYCLE_DEPLOYMENT_APPROVED: ${{ vars.ACCOUNT_LIFECYCLE_DEPLOYMENT_APPROVED || 'false' }}
+          ACCOUNT_LIFECYCLE_MAINTENANCE: 'true'
+          ACCOUNT_RETENTION_ENABLED: 'false'
+          ACCOUNT_ERASURE_ENABLED: 'false'
+          ERASURE_LEDGER_ENABLED: 'false'
+          ERASURE_LEDGER_CATALOGUE_ENABLED: 'false'
+          ERASURE_LEDGER_DEPLOYMENT_PROFILE: 'local-paused'
+          ERASURE_LEDGER_PROVIDER: 'LOCAL'
+          ERASURE_LEDGER_LOCAL_DEPLOYMENT_APPROVED: ${{ vars.ERASURE_LEDGER_LOCAL_DEPLOYMENT_APPROVED || 'false' }}
+          ERASURE_LEDGER_LOCAL_ACCEPTANCE_VERIFIED: 'false'
+          ERASURE_LEDGER_LOCAL_DIRECTORY: '/home/luha/geupddong-erasure-ledger'
+          ERASURE_LEDGER_LOCAL_STORE_ID: ${{ vars.ERASURE_LEDGER_LOCAL_STORE_ID }}
+          LOCAL_LEDGER_RUNTIME_UID: '1000'
+          LOCAL_LEDGER_RUNTIME_GID: '1000'
+          ERASURE_LEDGER_REALM: ${{ vars.ERASURE_LEDGER_REALM || 'production' }}
+          ERASURE_LEDGER_ACTIVE_KEY_ID: ${{ vars.ERASURE_LEDGER_ACTIVE_KEY_ID || 'k1' }}
+          ERASURE_LEDGER_KEYS_JSON: ${{ secrets.ERASURE_LEDGER_KEYS_JSON }}
+          ERASURE_CHECKPOINT_ENABLED: 'false'
+          ERASURE_CHECKPOINT_GITHUB_TOKEN: ${{ secrets.ERASURE_CHECKPOINT_GITHUB_TOKEN }}
+          ERASURE_CHECKPOINT_DATABASE_EPOCH: ${{ vars.ERASURE_CHECKPOINT_DATABASE_EPOCH }}
+          REDIS_PASSWORD: ${{ secrets.REDIS_PASSWORD }}
+        run: node scripts/prepare-account-lifecycle.mjs api
 
       - name: Set up JDK 21
         uses: actions/setup-java@v4
@@ -54,18 +86,60 @@ jobs:
         with:
           context: .
           push: true
-          tags: ${{ secrets.DOCKERHUB_USERNAME }}/toilet-api:latest
+          tags: |
+            ${{ secrets.DOCKERHUB_USERNAME }}/toilet-api:latest
+            ${{ secrets.DOCKERHUB_USERNAME }}/toilet-api:${{ github.sha }}
 
-      - name: Deploy to Mini PC via SSH
-        uses: appleboy/ssh-action@v1.0.3
-        with:
-          host: ${{ secrets.MINI_PC_HOST }}
-          port: ${{ secrets.MINI_PC_PORT }}
-          username: ${{ secrets.MINI_PC_USERNAME }}
-          key: ${{ secrets.MINI_PC_KEY }}
-          script: |
+      - name: Prepare pinned Tunnel SSH transport
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --tlsv1.2 \
+            --connect-timeout 10 --max-time 60 \
+            https://github.com/cloudflare/cloudflared/releases/download/2026.8.3/cloudflared-linux-amd64.deb \
+            -o "$RUNNER_TEMP/cloudflared.deb"
+          printf '%s  %s\n' 660b348d473bba81997445b534e7eaefaf4c4e16331866922326c338a7013dd9 "$RUNNER_TEMP/cloudflared.deb" | sha256sum -c -
+          dpkg-deb --extract "$RUNNER_TEMP/cloudflared.deb" "$RUNNER_TEMP/cloudflared-package"
+
+      - name: Deploy to Mini PC through Tunnel
+        shell: bash
+        env:
+          TUNNEL_SERVICE_TOKEN_ID: ${{ secrets.TUNNEL_DEPLOY_ACCESS_CLIENT_ID }}
+          TUNNEL_SERVICE_TOKEN_SECRET: ${{ secrets.TUNNEL_DEPLOY_ACCESS_CLIENT_SECRET }}
+          DEPLOY_SSH_KEY: ${{ secrets.MINI_PC_KEY }}
+          TUNNEL_KNOWN_HOSTS: ${{ secrets.TUNNEL_DEPLOY_SSH_KNOWN_HOSTS }}
+          TUNNEL_SSH_HOST: ${{ vars.TUNNEL_DEPLOY_SSH_HOST }}
+          TUNNEL_SSH_USER: ${{ secrets.MINI_PC_USERNAME }}
+          DEPLOY_SCRIPT: |
+            set -eu
+            umask 077
+            # Read-only preflight must finish BEFORE touching operational configuration.
+            /home/luha/.local/bin/maintenance-preflight api
+            test -x /home/luha/erasure-tools/local-ledger-preflight
+            printf '%s' '${{ steps.lifecycle.outputs.payload }}' | /home/luha/erasure-tools/local-ledger-preflight api '${{ vars.ERASURE_LEDGER_LOCAL_STORE_ID }}'
+            profile_photo_env=/home/luha/.config/geupddong/profile-photo.env
+            test -f "$profile_photo_env"
+            test "$(stat -c '%a:%u:%g' "$profile_photo_env")" = "600:$(id -u):$(id -g)"
+            profile_photo_names=$(sed -n 's/^\([A-Z0-9_]*\)=.*$/\1/p' "$profile_photo_env" | sort | paste -sd, -)
+            profile_photo_base_names='PROFILE_PHOTO_R2_ACCESS_KEY_ID,PROFILE_PHOTO_R2_BUCKET,PROFILE_PHOTO_R2_ENDPOINT,PROFILE_PHOTO_R2_SECRET_ACCESS_KEY'
+            profile_photo_cdn_names='PROFILE_PHOTO_CDN_TOKEN,PROFILE_PHOTO_CDN_ZONE_ID,PROFILE_PHOTO_R2_ACCESS_KEY_ID,PROFILE_PHOTO_R2_BUCKET,PROFILE_PHOTO_R2_ENDPOINT,PROFILE_PHOTO_R2_SECRET_ACCESS_KEY'
+            profile_photo_cdn_enabled='${{ vars.PROFILE_PHOTO_CDN_ENABLED || 'false' }}'
+            case "$profile_photo_cdn_enabled:$profile_photo_names" in
+              false:"$profile_photo_base_names"|false:"$profile_photo_cdn_names"|true:"$profile_photo_cdn_names") ;;
+              *) exit 1 ;;
+            esac
             mkdir -p ~/toilet-api
             cd ~/toilet-api
+
+            # Preserve the previous configuration and image ID; never prune rollback images here.
+            rollback_dir=$(mktemp -d "$PWD/rollback-preparation.XXXXXXXX")
+            for file in .env .account-lifecycle.env compose.yaml; do
+              if [ -f "$file" ]; then cp -p -- "$file" "$rollback_dir/"; fi
+            done
+            if docker container inspect toilet-api >/dev/null 2>&1; then
+              docker container inspect --format '{{.Image}}' toilet-api > "$rollback_dir/api-image-id"
+            fi
 
             cat <<EOF > .env
             API_PORT=${{ secrets.API_PORT }}
@@ -73,35 +147,51 @@ jobs:
             SPRING_DB_USERNAME=${{ secrets.SPRING_DB_USERNAME }}
             SPRING_DB_PASSWORD=${{ secrets.SPRING_DB_PASSWORD }}
             KAKAO_REST_API_KEY=${{ secrets.KAKAO_REST_API_KEY }}
+            GOOGLE_TRANSLATION_API_KEY=${{ secrets.GOOGLE_TRANSLATION_API_KEY }}
+            DISPLAY_GROUP_TRANSLATION_ENABLED=true
             GOOGLE_CLIENT_ID=${{ secrets.GOOGLE_CLIENT_ID }}
             GOOGLE_CLIENT_SECRET=${{ secrets.GOOGLE_CLIENT_SECRET }}
             KAKAO_CLIENT_ID=${{ secrets.KAKAO_CLIENT_ID }}
             KAKAO_CLIENT_SECRET=${{ secrets.KAKAO_CLIENT_SECRET }}
+            PROFILE_PHOTO_ENABLED=${{ vars.PROFILE_PHOTO_ENABLED || 'false' }}
+            PROFILE_PHOTO_CDN_ENABLED=${{ vars.PROFILE_PHOTO_CDN_ENABLED || 'false' }}
+            KAKAO_LOGIN_SCOPES=${{ vars.PROFILE_PHOTO_ENABLED == 'true' && 'profile_nickname,account_email,profile_image' || 'profile_nickname,account_email' }}
             REDIS_HOST=redis
             REDIS_PORT=6379
-            REDIS_PASSWORD=${{ secrets.REDIS_PASSWORD }}
             JWT_SECRET=${{ secrets.JWT_SECRET }}
+            SERVICE_ANALYTICS_ENABLED=true
+            ANALYTICS_VISITOR_HMAC_SECRET=${{ secrets.JWT_SECRET }}
+            SERVICE_ANALYTICS_DAILY_CRON=0 30 2 * * *
             AUTH_ADMIN_BOOTSTRAP_EMAILS=${{ secrets.AUTH_ADMIN_BOOTSTRAP_EMAILS }}
             WEB_CACHE_REVALIDATION_ENABLED=${{ vars.WEB_CACHE_REVALIDATION_ENABLED || 'false' }}
             WEB_CACHE_ORIGIN=${{ vars.WEB_CACHE_ORIGIN }}
+            WEB_CACHE_CONTRACT_VERSION=${{ vars.WEB_CACHE_CONTRACT_VERSION || '1' }}
             WEB_CACHE_REVALIDATION_SECRET=${{ secrets[vars.WEB_CACHE_ORIGIN == 'https://geupddong.com' && 'WEB_CACHE_PRODUCTION_REVALIDATION_SECRET' || 'WEB_CACHE_REVALIDATION_SECRET'] }}
+            WEB_CACHE_CLUSTER_PREVIEW_SECRET=${{ secrets.WEB_CACHE_REVALIDATION_SECRET }}
             EOF
 
-            cat <<EOF > compose.yaml
+            # Only base64 crosses the shell boundary; JSON and dollar signs remain literal.
+            umask 077
+            printf '%s' '${{ steps.lifecycle.outputs.redisPayload }}' | base64 --decode >> .env
+            printf '%s' '${{ steps.lifecycle.outputs.payload }}' | base64 --decode > .account-lifecycle.env
+            chmod 600 .env .account-lifecycle.env
+
+            cat <<'EOF' > compose.yaml
             services:
               redis:
                 image: redis:7.4-alpine
                 container_name: toilet-redis
                 restart: unless-stopped
-                command: ["sh", "-c", "exec redis-server --appendonly yes --requirepass \"\${REDIS_PASSWORD}\""]
+                command: ["sh", "-c", "exec redis-server --save '' --appendonly no --requirepass \"$$REDIS_PASSWORD\""]
                 env_file:
                   - .env
-                volumes:
-                  - redis-data:/data
+                # Do not mount/load the old redis-data volume. Its files require separate cleanup approval.
+                tmpfs:
+                  - /data:rw,noexec,nosuid,size=64m
                 networks:
                   - toilet-network
                 healthcheck:
-                  test: ["CMD-SHELL", "redis-cli -a \"\${REDIS_PASSWORD}\" ping | grep PONG"]
+                  test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$REDIS_PASSWORD\" redis-cli ping | grep -qx PONG"]
                   interval: 10s
                   timeout: 3s
                   retries: 5
@@ -113,11 +203,30 @@ jobs:
                     max-file: "5"
 
               api:
-                image: ${{ secrets.DOCKERHUB_USERNAME }}/toilet-api:latest
+                user: "1000:1000"
+                image: ${{ secrets.DOCKERHUB_USERNAME }}/toilet-api:${{ github.sha }}
                 container_name: toilet-api
+                environment:
+                  ERASURE_MAINTENANCE_LOCK_ENABLED: 'true'
+                  ERASURE_MAINTENANCE_DIRECTORY: '/home/luha/geupddong-maintenance'
+                volumes:
+                  - type: bind
+                    source: /home/luha/geupddong-erasure-ledger
+                    target: /home/luha/geupddong-erasure-ledger
+                    read_only: false
+                    bind:
+                      create_host_path: false
+                  - type: bind
+                    source: /home/luha/geupddong-maintenance
+                    target: /home/luha/geupddong-maintenance
+                    read_only: false
+                    bind:
+                      create_host_path: false
                 restart: unless-stopped
                 env_file:
                   - .env
+                  - .account-lifecycle.env
+                  - /home/luha/.config/geupddong/profile-photo.env
                 depends_on:
                   redis:
                     condition: service_healthy
@@ -135,10 +244,40 @@ jobs:
               toilet-network:
                 external: true
 
-            volumes:
-              redis-data:
             EOF
 
-            docker compose pull
-            docker compose up -d --remove-orphans
-            docker image prune -f --filter "until=24h"
+            docker compose config --quiet
+            docker compose pull api
+            docker compose up -d --no-deps --wait --wait-timeout 120 api
+        run: |
+          set -euo pipefail
+          umask 077
+          : "${TUNNEL_SERVICE_TOKEN_ID:?missing Access ID}"
+          : "${TUNNEL_SERVICE_TOKEN_SECRET:?missing Access secret}"
+          : "${DEPLOY_SSH_KEY:?missing existing deploy key}"
+          : "${TUNNEL_KNOWN_HOSTS:?missing pinned host keys}"
+          test "$TUNNEL_SSH_HOST" = 'ssh-deploy.geupddong.com'
+          [[ "$TUNNEL_SSH_USER" =~ ^[a-z_][a-z0-9_-]*$ ]]
+          printf '%s\n' "$DEPLOY_SSH_KEY" > "$RUNNER_TEMP/tunnel-deploy-key"
+          printf '%s\n' "$TUNNEL_KNOWN_HOSTS" > "$RUNNER_TEMP/tunnel-known-hosts"
+          printf '%s\n' "$DEPLOY_SCRIPT" > "$RUNNER_TEMP/tunnel-deploy-script"
+          ssh-keygen -y -P '' -f "$RUNNER_TEMP/tunnel-deploy-key" >/dev/null
+          bash -n "$RUNNER_TEMP/tunnel-deploy-script"
+          export PATH="$RUNNER_TEMP/cloudflared-package/usr/bin:$PATH"
+          # No automatic retry: a lost connection does not imply the remote deploy stopped.
+          timeout 10m ssh -F /dev/null -T -i "$RUNNER_TEMP/tunnel-deploy-key" \
+            -o IdentitiesOnly=yes -o BatchMode=yes -o PasswordAuthentication=no \
+            -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$RUNNER_TEMP/tunnel-known-hosts" \
+            -o HostKeyAlias=geupddong-mini-pc -o HostKeyAlgorithms=ssh-ed25519 \
+            -o ForwardAgent=no -o ClearAllForwardings=yes \
+            -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 \
+            -o 'ProxyCommand=cloudflared access ssh --hostname %h' \
+            "$TUNNEL_SSH_USER@$TUNNEL_SSH_HOST" 'bash -s' < "$RUNNER_TEMP/tunnel-deploy-script"
+
+      - name: Remove ephemeral Tunnel deploy credentials
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "${RUNNER_TEMP:?}"
+          rm -f -- "$RUNNER_TEMP/tunnel-deploy-key" "$RUNNER_TEMP/tunnel-known-hosts" "$RUNNER_TEMP/tunnel-deploy-script"

@@ -1,0 +1,23 @@
+// Test-only entry point. No production application startup, configuration or database migrations.
+allprojects {
+    layout.buildDirectory.set(layout.projectDirectory.dir('build/home-rank-live-preview'))
+    afterEvaluate {
+        def selected = layout.buildDirectory.dir('home-rank-live-preview-classes')
+        tasks.register('homeRankLivePreviewClasses', Sync) {
+            dependsOn testClasses
+            from(sourceSets.test.output.classesDirs) {
+                include 'com/example/toiletapi/toilet/HomeRankLivePreviewServer.class'
+                include 'com/example/toiletapi/toilet/HomeRankLivePreviewServer$*.class'
+            }
+            into selected
+        }
+        def bootJarType = project.plugins.getPlugin('org.springframework.boot').class.classLoader.loadClass('org.springframework.boot.gradle.tasks.bundling.BootJar')
+        tasks.register('homeRankLivePreviewJar', bootJarType) {
+            dependsOn tasks.named('homeRankLivePreviewClasses')
+            archiveFileName = 'home-rank-live-preview.jar'
+            mainClass = 'com.example.toiletapi.toilet.HomeRankLivePreviewServer'
+            classpath = files(selected) + sourceSets.main.output.classesDirs + configurations.productionRuntimeClasspath
+            targetJavaVersion = JavaVersion.VERSION_21
+        }
+    }
+}

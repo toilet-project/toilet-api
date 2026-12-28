@@ -1,0 +1,22 @@
+// Test-only entry point. No production application startup, configuration or database migrations.
+allprojects {
+    afterEvaluate {
+        def selected = layout.buildDirectory.dir('map-live-preview-classes')
+        tasks.register('mapLivePreviewClasses', Sync) {
+            dependsOn testClasses
+            from(sourceSets.test.output.classesDirs) {
+                include 'com/example/toiletapi/toilet/MapLivePreviewServer.class'
+                include 'com/example/toiletapi/toilet/MapLivePreviewServer$*.class'
+            }
+            into selected
+        }
+        def bootJarType = project.plugins.getPlugin('org.springframework.boot').class.classLoader.loadClass('org.springframework.boot.gradle.tasks.bundling.BootJar')
+        tasks.register('mapLivePreviewJar', bootJarType) {
+            dependsOn tasks.named('mapLivePreviewClasses')
+            archiveFileName = 'map-live-preview.jar'
+            mainClass = 'com.example.toiletapi.toilet.MapLivePreviewServer'
+            classpath = files(selected) + sourceSets.main.output.classesDirs + configurations.productionRuntimeClasspath
+            targetJavaVersion = JavaVersion.VERSION_21
+        }
+    }
+}

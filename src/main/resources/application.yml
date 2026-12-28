@@ -1,12 +1,57 @@
+account:
+  lifecycle:
+    maintenance: ${ACCOUNT_LIFECYCLE_MAINTENANCE:true}
+  erasure:
+    enabled: ${ACCOUNT_ERASURE_ENABLED:false}
+  retention:
+    enabled: ${ACCOUNT_RETENTION_ENABLED:false}
+
+reports:
+  quick-enabled: ${REPORTS_QUICK_ENABLED:false}
+
+# Enable after V40, the versioned region snapshot, backfill verification and restore tools are ready.
+growth:
+  enabled: ${GROWTH_ENABLED:false}
+
 web-cache:
   enabled: ${WEB_CACHE_REVALIDATION_ENABLED:false}
   origin: ${WEB_CACHE_ORIGIN:}
   secret: ${WEB_CACHE_REVALIDATION_SECRET:}
+  cluster-preview-secret: ${WEB_CACHE_CLUSTER_PREVIEW_SECRET:}
   poll-ms: 5000
+  # Keep v1 until the manual outbox V2 schema and the compatible Web receiver are deployed.
+  contract-version: ${WEB_CACHE_CONTRACT_VERSION:1}
+
+app:
+  duplicate-facilities:
+    enabled: ${DUPLICATE_FACILITIES_ENABLED:false}
+
+display-group-translation:
+  enabled: ${DISPLAY_GROUP_TRANSLATION_ENABLED:false}
+  api-key: ${GOOGLE_TRANSLATION_API_KEY:}
+  backfill-initial-delay-ms: ${DISPLAY_GROUP_TRANSLATION_BACKFILL_INITIAL_DELAY_MS:30000}
+  backfill-delay-ms: ${DISPLAY_GROUP_TRANSLATION_BACKFILL_DELAY_MS:300000}
+
+service-analytics:
+  enabled: ${SERVICE_ANALYTICS_ENABLED:false}
+  # Enable only after the admin bot-exclusion path is deployed; raw retention stays 35 days.
+  retain-bot-events: ${SERVICE_ANALYTICS_RETAIN_BOT_EVENTS:false}
+  visitor-secret: ${ANALYTICS_VISITOR_HMAC_SECRET:${JWT_SECRET:}}
+  daily-cron: "${SERVICE_ANALYTICS_DAILY_CRON:0 30 2 * * *}"
+  today-refresh-ms: ${SERVICE_ANALYTICS_TODAY_REFRESH_MS:300000}
+  today-initial-delay-ms: ${SERVICE_ANALYTICS_TODAY_INITIAL_DELAY_MS:60000}
 
 server:
   port: ${API_PORT}
   forward-headers-strategy: framework
+  servlet:
+    session:
+      cookie:
+        # OAuth state/return target uses JSESSIONID before JWT cookies are issued.
+        # Explicit flags also apply when the trusted proxy connects over HTTP.
+        secure: true
+        http-only: true
+        same-site: lax
 
 spring:
   jackson:
@@ -55,7 +100,7 @@ spring:
             client-authentication-method: client_secret_post
             authorization-grant-type: authorization_code
             redirect-uri: https://api.geupddong.com/login/oauth2/code/kakao
-            scope: profile_nickname, account_email
+            scope: ${KAKAO_LOGIN_SCOPES:profile_nickname, account_email}
             client-name: Kakao
         provider:
           kakao:
@@ -73,6 +118,7 @@ auth:
   jwt:
     secret: ${JWT_SECRET:}
     access-token-ttl: 15m
+    admin-access-token-ttl: 30m
     refresh-token-ttl: 14d
   admin-bootstrap:
     # OAuth 로그인 구현 시, 여기 등록된 "이메일 인증 완료" 계정에만 최초 ADMIN 역할을 부여한다.
@@ -95,3 +141,46 @@ management:
         http.server.requests: true
       slo:
         http.server.requests: 100ms,250ms,500ms,1s,2s
+erasure:
+  ledger:
+    enabled: ${ERASURE_LEDGER_ENABLED:false}
+    provider: ${ERASURE_LEDGER_PROVIDER:R2}
+    local-acceptance-verified: ${ERASURE_LEDGER_LOCAL_ACCEPTANCE_VERIFIED:false}
+    local-directory: ${ERASURE_LEDGER_LOCAL_DIRECTORY:}
+    local-store-id: ${ERASURE_LEDGER_LOCAL_STORE_ID:}
+    domestic-acceptance-verified: ${ERASURE_LEDGER_DOMESTIC_ACCEPTANCE_VERIFIED:false}
+    catalogue-enabled: ${ERASURE_LEDGER_CATALOGUE_ENABLED:false}
+    realm: ${ERASURE_LEDGER_REALM:production}
+    bucket: ${ERASURE_LEDGER_BUCKET:geupddong-account-erasure-ledger}
+    endpoint: ${ERASURE_LEDGER_ENDPOINT:}
+    access-key-id: ${ERASURE_LEDGER_ACCESS_KEY_ID:}
+    secret-access-key: ${ERASURE_LEDGER_SECRET_ACCESS_KEY:}
+    active-key-id: ${ERASURE_LEDGER_ACTIVE_KEY_ID:k1}
+    keys-json: ${ERASURE_LEDGER_KEYS_JSON:}
+
+# Separate approval is required to activate persistence; the design preview remains memory-only.
+reviews:
+  enabled: ${REVIEWS_ENABLED:false}
+  create-cooldown-seconds: ${REVIEWS_CREATE_COOLDOWN_SECONDS:60}
+  max-per-day: ${REVIEWS_MAX_PER_DAY:10}
+  unlink-enabled: ${REVIEW_UNLINK_ENABLED:false}
+  unlink-local-verified: ${REVIEW_UNLINK_LOCAL_VERIFIED:false}
+  unlink-directory: ${REVIEW_UNLINK_DIRECTORY:}
+  unlink-store-id: ${REVIEW_UNLINK_STORE_ID:}
+  guard-cleanup-enabled: ${REVIEW_GUARD_CLEANUP_ENABLED:false}
+
+# OFF until photo notice, private R2, deletion and provider consent acceptance are complete.
+profile-photo:
+  enabled: ${PROFILE_PHOTO_ENABLED:false}
+  endpoint: ${PROFILE_PHOTO_R2_ENDPOINT:}
+  bucket: ${PROFILE_PHOTO_R2_BUCKET:}
+  access-key-id: ${PROFILE_PHOTO_R2_ACCESS_KEY_ID:}
+  secret-access-key: ${PROFILE_PHOTO_R2_SECRET_ACCESS_KEY:}
+  python: ${PROFILE_PHOTO_PYTHON:python3}
+  converter: ${PROFILE_PHOTO_CONVERTER:/app/normalize_profile_photo.py}
+  cdn:
+    enabled: ${PROFILE_PHOTO_CDN_ENABLED:false}
+    zone-id: ${PROFILE_PHOTO_CDN_ZONE_ID:}
+    token: ${PROFILE_PHOTO_CDN_TOKEN:}
+    public-origin: https://api.geupddong.com
+    poll-ms: 1000
