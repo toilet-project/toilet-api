@@ -1,0 +1,189 @@
+package com.example.toiletapi.announcement;
+
+import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.*;
+import static org.mockito.Mockito.*;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
+
+import com.example.toiletapi.auth.config.OAuthLoginSuccessHandler;
+import com.example.toiletapi.auth.config.SecurityConfig;
+import com.example.toiletapi.auth.model.AuditAction;
+import com.example.toiletapi.auth.service.AuditLogService;
+import com.example.toiletapi.global.config.CorsConfig;
+import jakarta.servlet.http.Cookie;
+import java.time.Instant;
+import java.time.LocalDateTime;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.context.TestConfiguration;
+import org.springframework.boot.webmvc.test.autoconfigure.WebMvcTest;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Import;
+import org.springframework.core.io.ClassPathResource;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
+import org.springframework.jdbc.datasource.DriverManagerDataSource;
+import org.springframework.jdbc.datasource.init.ResourceDatabasePopulator;
+import org.springframework.security.oauth2.jwt.Jwt;
+import org.springframework.security.oauth2.jwt.JwtDecoder;
+import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.transaction.annotation.EnableTransactionManagement;
+
+@WebMvcTest(value = {AnnouncementController.class, AdminAnnouncementController.class}, properties = {
+        "spring.security.oauth2.client.registration.google.client-id=test-google-client",
+        "spring.security.oauth2.client.registration.google.client-secret=test-google-secret",
+        "spring.security.oauth2.client.registration.kakao.client-id=test-kakao-client",
+        "spring.security.oauth2.client.registration.kakao.client-secret=test-kakao-secret"
+})
+@Import({SecurityConfig.class, CorsConfig.class, AnnouncementService.class, AnnouncementTest.Storage.class})
+class AnnouncementTest {
+    private static final String PUBLIC = "/api/v1/announcements";
+    private static final String ADMIN = "/api/admin/v1/announcements";
+    private static final String ORIGIN = "https://admin.geupddong.com";
+    private static final String DRAFT = """
+            {"title":"  공지  ","content":"첫 줄\\r\\n다음 줄","visible":false}
+            """;
+    private static final String PUBLISH = """
+            {"title":"공지","content":"공개 본문","visible":true,"version":0}
+            """;
+    @Autowired MockMvc mvc;
+    @Autowired JdbcTemplate jdbc;
+    @Autowired AnnouncementService service;
+    @MockitoBean AuditLogService audit;
+    @MockitoBean JwtDecoder decoder;
+    @MockitoBean OAuthLoginSuccessHandler loginSuccess;
+
+    @TestConfiguration
+    @EnableTransactionManagement
+    static class Storage {
+        @Bean JdbcTemplate jdbcTemplate() {
+            var db = new DriverManagerDataSource("jdbc:h2:mem:" + UUID.randomUUID() + ";MODE=MySQL;DB_CLOSE_DELAY=-1", "sa", "");
+            new ResourceDatabasePopulator(new ClassPathResource("db/migration/V47__home_announcements.sql")).execute(db);
+            var jdbc = new JdbcTemplate(db);
+            jdbc.execute("CREATE TABLE app_user(user_id BIGINT PRIMARY KEY,status VARCHAR(30),auth_version BIGINT)");
+            jdbc.execute("CREATE TABLE user_role(user_id BIGINT,role VARCHAR(30))");
+            return jdbc;
+        }
+
+        @Bean DataSourceTransactionManager transactionManager(JdbcTemplate jdbc) {
+            return new DataSourceTransactionManager(jdbc.getDataSource());
+        }
+    }
+
+    @BeforeEach void setup() {
+        jdbc.execute("TRUNCATE TABLE announcement RESTART IDENTITY");
+        jdbc.update("DELETE FROM app_user");
+        jdbc.update("DELETE FROM user_role");
+        jdbc.update("INSERT INTO app_user VALUES (1,'ACTIVE',2)");
+        jdbc.update("INSERT INTO user_role VALUES (1,'ADMIN')");
+        for (String role : List.of("USER", "ADMIN")) {
+            when(decoder.decode(role)).thenReturn(Jwt.withTokenValue(role).header("alg", "HS256").subject("1")
+                    .claim("roles", List.of(role)).claim("auth_version", 2).issuedAt(Instant.now())
+                    .expiresAt(Instant.now().plusSeconds(60)).build());
+        }
+    }
+
+    @Test void draftPublicationCorrectionAndHidingAreReflectedWithoutLeakingPrivateFields() throws Exception {
+        var cookie = new Cookie("geupddong_access", "ADMIN");
+        mvc.perform(post(ADMIN).cookie(cookie).header("Origin", ORIGIN).contentType("application/json").content(DRAFT))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.id").value(1)).andExpect(jsonPath("$.title").value("공지"))
+                .andExpect(jsonPath("$.content").value("첫 줄\n다음 줄")).andExpect(jsonPath("$.visible").value(false))
+                .andExpect(jsonPath("$.publishedAt").isEmpty()).andExpect(jsonPath("$.version").value(0));
+        verify(audit).record(1L, AuditAction.ANNOUNCEMENT_CREATED, "ANNOUNCEMENT", 1L, Map.of("visible", false));
+        mvc.perform(get(PUBLIC)).andExpect(status().isOk()).andExpect(content().json("[]"));
+        mvc.perform(get(PUBLIC + "/1")).andExpect(status().isNotFound());
+        mvc.perform(get(ADMIN).cookie(cookie)).andExpect(status().isOk()).andExpect(jsonPath("$.items[0].visible").value(false))
+                .andExpect(jsonPath("$.items[0].content").doesNotExist()).andExpect(jsonPath("$.totalPages").value(1))
+                .andExpect(header().string("Cache-Control", org.hamcrest.Matchers.containsString("no-store")));
+        mvc.perform(get(ADMIN + "/1").cookie(cookie)).andExpect(status().isOk()).andExpect(jsonPath("$.content").exists());
+        mvc.perform(put(ADMIN + "/1").cookie(cookie).header("Origin", ORIGIN).contentType("application/json").content(PUBLISH))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.version").value(1)).andExpect(jsonPath("$.visible").value(true));
+        mvc.perform(get(PUBLIC)).andExpect(status().isOk()).andExpect(jsonPath("$[0].title").value("공지"))
+                .andExpect(jsonPath("$[0].content").doesNotExist()).andExpect(jsonPath("$[0].version").doesNotExist())
+                .andExpect(jsonPath("$[0].publishedAt", org.hamcrest.Matchers.endsWith("+09:00")));
+        mvc.perform(get(PUBLIC + "/1")).andExpect(status().isOk()).andExpect(jsonPath("$.content").value("공개 본문"))
+                .andExpect(jsonPath("$.visible").doesNotExist()).andExpect(jsonPath("$.updatedAt").doesNotExist())
+                .andExpect(jsonPath("$.version").doesNotExist()).andExpect(header().string("Cache-Control", "no-store"));
+        var published = service.published(1).publishedAt();
+        mvc.perform(put(ADMIN + "/1").header("Authorization", "Bearer ADMIN").contentType("application/json").content(PUBLISH))
+                .andExpect(status().isConflict());
+        mvc.perform(put(ADMIN + "/2").header("Authorization", "Bearer ADMIN").contentType("application/json").content(PUBLISH))
+                .andExpect(status().isNotFound());
+        mvc.perform(put(ADMIN + "/1").header("Authorization", "Bearer ADMIN").contentType("application/json")
+                .content(PUBLISH.replace("true", "false").replace("0", "1"))).andExpect(status().isOk());
+        mvc.perform(get(PUBLIC + "/1")).andExpect(status().isNotFound());
+        mvc.perform(get(PUBLIC)).andExpect(content().json("[]"));
+        mvc.perform(put(ADMIN + "/1").header("Authorization", "Bearer ADMIN").contentType("application/json")
+                .content(PUBLISH.replace("0", "2").replace("공개", "새"))).andExpect(status().isOk());
+        assertEquals(published, service.published(1).publishedAt());
+        assertEquals("새 본문", service.published(1).content());
+        verify(audit).record(1L, AuditAction.ANNOUNCEMENT_UPDATED, "ANNOUNCEMENT", 1L, Map.of("visible", true, "version", 3L));
+    }
+
+    @Test void onlyCurrentAdministratorsCanManageAndOnlyAdminOriginCanWriteWithCookies() throws Exception {
+        mvc.perform(get(ADMIN)).andExpect(status().isUnauthorized());
+        mvc.perform(get(ADMIN + "/1").header("Authorization", "Bearer USER")).andExpect(status().isForbidden());
+        mvc.perform(post(ADMIN).header("Authorization", "Bearer USER").contentType("application/json").content(DRAFT))
+                .andExpect(status().isForbidden());
+        var cookie = new Cookie("geupddong_access", "ADMIN");
+        mvc.perform(post(ADMIN).cookie(cookie).contentType("application/json").content(DRAFT)).andExpect(status().isForbidden());
+        for (String origin : List.of("https://geupddong.com", "https://preview.geupddong.com")) {
+            mvc.perform(post(ADMIN).cookie(cookie).header("Origin", origin).contentType("application/json").content(DRAFT))
+                    .andExpect(status().isForbidden());
+        }
+        jdbc.update("DELETE FROM user_role");
+        mvc.perform(get(ADMIN).cookie(cookie)).andExpect(status().isForbidden());
+        mvc.perform(post(ADMIN).cookie(cookie).header("Origin", ORIGIN).contentType("application/json").content(DRAFT))
+                .andExpect(status().isForbidden());
+        jdbc.update("UPDATE app_user SET auth_version = 3");
+        mvc.perform(put(ADMIN + "/1").cookie(cookie).header("Origin", ORIGIN).contentType("application/json").content(PUBLISH))
+                .andExpect(status().isUnauthorized());
+        verifyNoInteractions(audit);
+    }
+
+    @Test void publicListIsBoundedSortedByFirstPublicationAndAdminPagesIncludeDrafts() throws Exception {
+        var now = LocalDateTime.of(2026, 1, 2, 12, 0);
+        for (int i = 1; i <= 23; i++) {
+            jdbc.update("INSERT INTO announcement (title, content, visible, published_at, updated_at) VALUES (?,?,?,?,?)",
+                    "공지 " + i, "내용", i != 23, i == 1 ? now.plusDays(1) : now, now);
+        }
+        var rows = service.recent();
+        assertEquals(20, rows.size());
+        assertEquals(1, rows.getFirst().id());
+        assertEquals(22, rows.get(1).id());
+        mvc.perform(get(ADMIN + "?size=10&page=2").header("Authorization", "Bearer ADMIN")).andExpect(status().isOk())
+                .andExpect(jsonPath("$.items.length()").value(3)).andExpect(jsonPath("$.items[0].id").value(3))
+                .andExpect(jsonPath("$.totalPages").value(3)).andExpect(jsonPath("$.totalElements").value(23));
+        mvc.perform(get(ADMIN + "?size=51").header("Authorization", "Bearer ADMIN")).andExpect(status().isBadRequest());
+    }
+
+    @Test void invalidInputsCannotPublishOrOverwrite() throws Exception {
+        for (String body : List.of("", DRAFT.replace("공지", " "), DRAFT.replace("공지", "이름\\n두 줄"),
+                DRAFT.replace("공지", "가".repeat(101)), DRAFT.replace("첫 줄", "가".repeat(5001)),
+                DRAFT.replace("false", "1"), DRAFT.replace("false", "\"true\""), DRAFT.replace("false", "false,\"visible\":true"),
+                DRAFT + DRAFT, PUBLISH)) {
+            mvc.perform(post(ADMIN).header("Authorization", "Bearer ADMIN").contentType("application/json").content(body))
+                    .andExpect(status().isBadRequest());
+        }
+        for (String body : List.of(DRAFT, PUBLISH.replace("0", "0.5"), PUBLISH.replace("0", "-1"))) {
+            mvc.perform(put(ADMIN + "/1").header("Authorization", "Bearer ADMIN").contentType("application/json").content(body))
+                    .andExpect(status().isBadRequest());
+        }
+        mvc.perform(post(ADMIN).header("Authorization", "Bearer ADMIN").contentType("application/json").content("x".repeat(33000)))
+                .andExpect(status().isPayloadTooLarge());
+        verifyNoInteractions(audit);
+    }
+
+    @Test void auditFailureRollsBackWrite() {
+        doThrow(new IllegalStateException("audit unavailable")).when(audit).record(anyLong(), any(), any(), anyLong(), anyMap());
+        assertThrows(IllegalStateException.class, () -> service.create(decoder.decode("ADMIN"),
+                new AnnouncementInput("신규", "내용", true, null)));
+        assertTrue(service.recent().isEmpty());
+    }
+}
