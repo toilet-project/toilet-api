@@ -162,6 +162,12 @@ class HomeRankLivePreviewServerTest {
             db.update("INSERT INTO policy_document VALUES('RANKING_PUBLICATION')");
             assertEquals(0, json.readTree(reads.read(RANKING)).get("items").size());
             verify(pool, times(4)).getConnection();
+            db.update("UPDATE toilet SET visibility_status='HIDDEN' WHERE toilet_id=1");
+            var refreshed = json.readTree(reads.read(POPULAR));
+            assertEquals(1, refreshed.get("reviews").size());
+            assertEquals(2, refreshed.at("/reviews/0/id").asInt());
+            // Cache hit reuses counts but makes one guarded read of visible public names.
+            verify(pool, times(5)).getConnection();
         }
     }
 }

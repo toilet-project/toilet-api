@@ -156,13 +156,13 @@ public final class HomeRankLivePreviewServer {
     // Pin the reviewed, whitespace-normalized PreparedStatement text. Fail closed
     // on repository changes, including added fields in the public projections.
     private static final String TOP = "5f8070bafce644dc04a545002df6964c1afd542dad9d7479b19e307aa33f8032";
-    private static final String DISTRICT = "81d4e29e176c276e51e8a005a2def7cf6697922c8fe1f3e0e10486541502cd9d";
-    private static final String NAMES = "c5bb0939293a168cbc35a7e778ff1ce85bff43bd950b7a87c0938a23cefb7cb0";
+    private static final String DISTRICT = "91d0fc7fe31bcc15ac77aa536b5ecb36407dbf01d995917cb16fa0568caaf188";
+    private static final String NAMES = "3a4b2e4ca6be226676b8d5ceb2342514e6f584474777ac552deab0311a774417";
 
     static boolean permits(String sql) {
         if (sql == null || sql.length() > 5000) return false;
         String query = sql.replaceAll("\\s+", " ").trim();
-        if (query.startsWith("SELECT tr.toilet_id,tr.locale,tr.name ")) {
+        if (query.startsWith("SELECT t.toilet_id, t.name, ko.name AS source_name, ")) {
             // NamedParameterJdbcTemplate expands between 1 and 30 public IDs.
             query = query.replaceFirst(" IN \\(\\?(?:, ?\\?){0,29}\\)", " IN (?)");
             return digest(query).equals(NAMES);
