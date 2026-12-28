@@ -1,6 +1,7 @@
 -- Only update the original, unchanged guide. Preserve its date and all editorial changes.
 UPDATE announcement
-SET content = '이제 급똥을 열면 홈에서 가까운 화장실 3곳을 바로 볼 수 있어요. 우리 동네에서 사람들이 많이 찾은 화장실과 내가 모은 업적, 경험치 순위도 한곳에 모았어요.
+SET title = '[업데이트]26.12.28 신규 기능 추가',
+    content = '이제 급똥을 열면 홈에서 가까운 화장실 3곳을 바로 볼 수 있어요. 우리 동네에서 사람들이 많이 찾은 화장실과 내가 모은 업적, 경험치 순위도 한곳에 모았어요.
 
 휴대폰에서는 배너 아래에 내 위치와 가까운 화장실이 나와요. 아래로 내리면 경험치 랭킹, 인기 화장실, 공지사항, 지역별 화장실 지도가 차례로 보여요.
 
@@ -111,7 +112,7 @@ INSERT INTO announcement_translation (announcement_id, locale, title, content)
 SELECT a.announcement_id, tr.locale, tr.title, tr.content
 FROM announcement a
 CROSS JOIN (
-    SELECT 'en' AS locale, '[Update] Dec 28, 2026 · Meet the new Geupddong home page' AS title,
+    SELECT 'en' AS locale, '[Update] Dec 28, 2026 · New features' AS title,
            'Open Geupddong to see the three closest restrooms at a glance. You can also find popular restrooms in your area, see the badges you’ve earned and check your XP ranking, all on the new home page.
 
 On your phone, you’ll see your location and nearby restrooms first. Scroll down for the XP leaderboard, popular restrooms, notices and a map by region. The screenshots below show the Korean interface.
@@ -166,7 +167,7 @@ On your phone, use “Home,” “Map” and “Regions” at the bottom of the 
 
 ![Map and Explore regions in the desktop navigation bar](/notices/home-20261228/nav.png)' AS content
     UNION ALL
-    SELECT 'ja' AS locale, '[アップデート] 2026年12月28日 Geupddongにホーム画面ができました' AS title,
+    SELECT 'ja' AS locale, '[アップデート] 2026年12月28日 新機能の追加' AS title,
            'Geupddongを開くと、近くのトイレが3か所まですぐにわかるようになりました。地域で人気のトイレや、これまでに獲得したバッジ、経験値の順位もホーム画面で確認できます。
 
 スマートフォンでは、現在地と近くのトイレが最初に表示されます。下にスクロールすると、経験値ランキング、人気のトイレ、お知らせ、地域別マップの順に並んでいます。以下の画像は韓国語版の画面例です。
@@ -221,7 +222,7 @@ On your phone, use “Home,” “Map” and “Regions” at the bottom of the 
 
 ![パソコンの画面上部にある「地図」と「地域別マップ」](/notices/home-20261228/nav.png)' AS content
     UNION ALL
-    SELECT 'zh-CN' AS locale, '[更新] 2026年12月28日 Geupddong 首页上线了' AS title,
+    SELECT 'zh-CN' AS locale, '[更新] 2026年12月28日 新增功能' AS title,
            '现在打开 Geupddong，就能在首页看到离你最近的 3 个卫生间。附近的热门卫生间、你收集的徽章和经验值排名，也都可以在这里查看。
 
 在手机上，首页先显示你的位置和附近的卫生间。往下滑，依次可以看到经验值排行、热门卫生间、公告和地区地图。下方截图均以韩语界面为例。
@@ -276,7 +277,7 @@ On your phone, use “Home,” “Map” and “Regions” at the bottom of the 
 
 ![电脑页面顶部的“地图”和“按地区查找”按钮](/notices/home-20261228/nav.png)' AS content
     UNION ALL
-    SELECT 'zh-TW' AS locale, '[更新] 2026年12月28日 Geupddong 全新首頁上線' AS title,
+    SELECT 'zh-TW' AS locale, '[更新] 2026年12月28日 新增功能' AS title,
            '現在打開 Geupddong，就能在首頁看到離你最近的 3 間洗手間。想知道附近哪些洗手間最熱門、自己收集了哪些徽章，或是經驗值排第幾名，也都能在這裡找到答案。
 
 手機版會先顯示你的位置和附近的洗手間。往下滑，就能依序看到經驗值排行、熱門洗手間、公告和地區地圖。以下截圖皆以韓文版為例。
@@ -331,7 +332,7 @@ On your phone, use “Home,” “Map” and “Regions” at the bottom of the 
 
 ![電腦畫面上方的「地圖」和「依地區查找」按鈕](/notices/home-20261228/nav.png)' AS content
     UNION ALL
-    SELECT 'zh-HK' AS locale, '[更新] 2026年12月28日 Geupddong 推出全新首頁' AS title,
+    SELECT 'zh-HK' AS locale, '[更新] 2026年12月28日 新增功能' AS title,
            '現在開啟 Geupddong，即可在首頁看到最近的 3 個洗手間。你亦可以在同一頁查看區內熱門的洗手間、已收集的徽章和自己的經驗值排名。
 
 手機版會先顯示你的位置和附近的洗手間。向下捲動，就會依次看到經驗值排行、熱門洗手間、公告和地區地圖。以下截圖均以韓文版為例。
@@ -388,7 +389,7 @@ On your phone, use “Home,” “Map” and “Regions” at the bottom of the 
 ) tr
 LEFT JOIN announcement_translation existing ON existing.announcement_id = a.announcement_id
 WHERE a.announcement_id = 1 AND a.visible = TRUE AND a.version = 3 AND a.image_bytes IS NULL
-  AND a.title = '[업데이트]26.12.28 급똥 홈이 생겼어요'
+  AND a.title = '[업데이트]26.12.28 신규 기능 추가'
   AND REPLACE(a.content, CHAR(13), '') = REPLACE('이제 급똥을 열면 홈에서 가까운 화장실 3곳을 바로 볼 수 있어요. 우리 동네에서 사람들이 많이 찾은 화장실과 내가 모은 업적, 경험치 순위도 한곳에 모았어요.
 
 휴대폰에서는 배너 아래에 내 위치와 가까운 화장실이 나와요. 아래로 내리면 경험치 랭킹, 인기 화장실, 공지사항, 지역별 화장실 지도가 차례로 보여요.

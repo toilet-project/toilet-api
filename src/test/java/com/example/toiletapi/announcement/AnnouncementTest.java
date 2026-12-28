@@ -334,7 +334,8 @@ class AnnouncementTest {
         localize.execute(db);
         var localized = service.detail(admin, 1);
         assertEquals(3, localized.version());
-        assertEquals(original.title(), localized.title());
+        assertEquals("[업데이트]26.12.28 신규 기능 추가", localized.title());
+        assertEquals("[Update] Dec 28, 2026 · New features", localized.translations().get("en").title());
         assertEquals(original.publishedAt(), localized.publishedAt());
         assertTrue(localized.content().contains("휴대폰에서는"));
         assertEquals(AnnouncementTranslation.LANGUAGES, localized.translations().keySet());
