@@ -6,9 +6,13 @@ import java.util.Set;
 import java.util.regex.Pattern;
 import org.springframework.util.MultiValueMap;
 
-record AnnouncementSearch(int page, int size, String keyword, LocalDate from, LocalDate to) {
-    private static final Set<String> PARAMETERS = Set.of("page", "size", "q", "from", "to");
+record AnnouncementSearch(int page, int size, String keyword, LocalDate from, LocalDate to, boolean byViews) {
+    private static final Set<String> PARAMETERS = Set.of("page", "size", "q", "from", "to", "sort");
     private static final Pattern INVALID_TEXT = Pattern.compile("[\\p{Cc}\\p{Cs}]");
+
+    AnnouncementSearch(int page, int size, String keyword, LocalDate from, LocalDate to) {
+        this(page, size, keyword, from, to, false);
+    }
 
     static int recentSize(MultiValueMap<String, String> params) {
         if (params.isEmpty()) return 20;
@@ -19,7 +23,7 @@ record AnnouncementSearch(int page, int size, String keyword, LocalDate from, Lo
     }
 
     boolean firstPage() {
-        return page == 0 && keyword.isEmpty() && from == null && to == null;
+        return !byViews && page == 0 && keyword.isEmpty() && from == null && to == null;
     }
 
     static AnnouncementSearch parse(MultiValueMap<String, String> params) {
@@ -38,7 +42,9 @@ record AnnouncementSearch(int page, int size, String keyword, LocalDate from, Lo
         if (from != null && to != null && from.isAfter(to)) {
             throw new IllegalArgumentException("시작일은 종료일보다 늦을 수 없습니다.");
         }
-        return new AnnouncementSearch(page, size, keyword, from, to);
+        String sort = params.getFirst("sort");
+        if (sort != null && !sort.equals("views")) throw new IllegalArgumentException("정렬 조건을 확인해 주세요.");
+        return new AnnouncementSearch(page, size, keyword, from, to, "views".equals(sort));
     }
 
     // Match the browser's trim() for Unicode whitespace, including non-breaking spaces.

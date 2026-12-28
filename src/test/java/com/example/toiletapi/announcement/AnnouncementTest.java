@@ -69,7 +69,8 @@ class AnnouncementTest {
         @Bean JdbcTemplate jdbcTemplate() {
             var db = new DriverManagerDataSource("jdbc:h2:mem:" + UUID.randomUUID() + ";MODE=MySQL;DB_CLOSE_DELAY=-1", "sa", "");
             new ResourceDatabasePopulator(new ClassPathResource("db/migration/V47__home_announcements.sql"),
-                    new ClassPathResource("db/migration/V50__announcement_revision.sql")).execute(db);
+                    new ClassPathResource("db/migration/V50__announcement_revision.sql"),
+                    new ClassPathResource("db/migration/V51__announcement_image_and_views.sql")).execute(db);
             var jdbc = new JdbcTemplate(db);
             jdbc.execute("CREATE TABLE app_user(user_id BIGINT PRIMARY KEY,status VARCHAR(30),auth_version BIGINT)");
             jdbc.execute("CREATE TABLE user_role(user_id BIGINT,role VARCHAR(30))");
@@ -284,6 +285,35 @@ class AnnouncementTest {
         }
     }
 
+    @Test void homeGuideMigrationPreservesAdminEditsAndOriginalPublication() {
+        var launch = new ResourceDatabasePopulator(
+                new ClassPathResource("db/migration/V48__home_launch_announcement.sql"),
+                new ClassPathResource("db/migration/V49__retitle_home_launch_announcement.sql"));
+        var guide = new ResourceDatabasePopulator(new ClassPathResource("db/migration/V52__home_launch_guide.sql"));
+        var db = jdbc.getDataSource();
+        var admin = decoder.decode("ADMIN");
+        launch.execute(db);
+        var original = service.detail(admin, 1);
+        var revision = jdbc.queryForObject("SELECT revision FROM announcement_revision", Long.class);
+        guide.execute(db);
+        var updated = service.detail(admin, 1);
+        assertEquals(original.publishedAt(), updated.publishedAt());
+        assertEquals("[업데이트]26.12.28 급똥 홈이 생겼어요", updated.title());
+        assertEquals(2, updated.version());
+        assertTrue(updated.content().contains("](/notices/home-20261228/nearest.png)"));
+        assertEquals(revision + 1, jdbc.queryForObject("SELECT revision FROM announcement_revision", Long.class));
+        guide.execute(db);
+        assertEquals(updated, service.detail(admin, 1));
+        for (String edit : List.of("version=2", "visible=FALSE", "title='편집한 제목'", "content='편집한 내용'")) {
+            jdbc.execute("TRUNCATE TABLE announcement RESTART IDENTITY");
+            launch.execute(db);
+            jdbc.update("UPDATE announcement SET " + edit);
+            var edited = service.detail(admin, 1);
+            guide.execute(db);
+            assertEquals(edited, service.detail(admin, 1));
+        }
+    }
+
     @Test void invalidInputsCannotPublishOrOverwrite() throws Exception {
         for (String body : List.of("", DRAFT.replace("공지", " "), DRAFT.replace("공지", "이름\\n두 줄"),
                 DRAFT.replace("공지", "가".repeat(101)), DRAFT.replace("첫 줄", "가".repeat(5001)),
@@ -299,6 +329,122 @@ class AnnouncementTest {
         mvc.perform(post(ADMIN).header("Authorization", "Bearer ADMIN").contentType("application/json").content("x".repeat(33000)))
                 .andExpect(status().isPayloadTooLarge());
         verifyNoInteractions(audit);
+    }
+
+    private static String withImage(String json, String image) {
+        return json.strip().replaceFirst("\\}$", java.util.regex.Matcher.quoteReplacement(",\"image\":" + image + "}"));
+    }
+
+    private static String image(String format, int width, int height) throws Exception {
+        var bytes = new java.io.ByteArrayOutputStream();
+        var source = new java.awt.image.BufferedImage(width, height, java.awt.image.BufferedImage.TYPE_INT_RGB);
+        assertTrue(javax.imageio.ImageIO.write(source, format, bytes));
+        bytes.write("<script>tail</script>".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        return "{\"src\":\"data:image/" + format + ";base64," + java.util.Base64.getEncoder().encodeToString(bytes.toByteArray())
+                + "\",\"alt\":\"  지도 예시  \"}";
+    }
+
+    @Test void onlyDetailsIncludeTheSanitizedImageAndOlderEditorsPreserveIt() throws Exception {
+        String png = image("png", 5, 3);
+        var cookie = new Cookie("geupddong_access", "ADMIN");
+        mvc.perform(post(ADMIN).cookie(cookie).header("Origin", ORIGIN).contentType("application/json")
+                        .content(withImage(DRAFT, png)))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.image.alt").value("지도 예시"));
+        mvc.perform(get(PUBLIC + "/1")).andExpect(status().isNotFound());
+        var file = jdbc.queryForObject("SELECT image_bytes FROM announcement", byte[].class);
+        assertEquals(5, javax.imageio.ImageIO.read(new java.io.ByteArrayInputStream(file)).getWidth());
+        assertFalse(new String(file, java.nio.charset.StandardCharsets.ISO_8859_1).contains("<script>"));
+        mvc.perform(put(ADMIN + "/1").cookie(cookie).header("Origin", ORIGIN).contentType("application/json").content(PUBLISH))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.image.alt").value("지도 예시"));
+        mvc.perform(get(PUBLIC + "/1")).andExpect(status().isOk())
+                .andExpect(jsonPath("$.image.src").value("data:image/png;base64," + java.util.Base64.getEncoder().encodeToString(file)))
+                .andExpect(jsonPath("$.image.alt").value("지도 예시"));
+        mvc.perform(get(PUBLIC)).andExpect(jsonPath("$[0].image").doesNotHaveJsonPath());
+        mvc.perform(get(SEARCH)).andExpect(jsonPath("$.items[0].image").doesNotHaveJsonPath());
+        mvc.perform(get(ADMIN).cookie(cookie)).andExpect(jsonPath("$.items[0].image").doesNotHaveJsonPath());
+        mvc.perform(put(ADMIN + "/1").cookie(cookie).header("Origin", ORIGIN).contentType("application/json")
+                        .content(withImage(PUBLISH, "null"))).andExpect(status().isConflict());
+        assertNotNull(service.published(1).image());
+        mvc.perform(put(ADMIN + "/1").cookie(cookie).header("Origin", ORIGIN).contentType("application/json")
+                        .content(withImage(PUBLISH.replace("0", "1"), image("jpeg", 3, 4))))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.image.src", org.hamcrest.Matchers.startsWith("data:image/jpeg;base64,")));
+        mvc.perform(put(ADMIN + "/1").cookie(cookie).header("Origin", ORIGIN).contentType("application/json")
+                        .content(withImage(PUBLISH.replace("0", "2"), "null"))).andExpect(status().isOk());
+        assertNull(service.published(1).image());
+        assertNull(jdbc.queryForObject("SELECT image_alt FROM announcement", String.class));
+    }
+
+    @Test void invalidImagesNeverBecomePublic() throws Exception {
+        String png = image("png", 1, 1);
+        for (String invalid : List.of(png.replace("지도 예시", " "), png.replace("지도 예시", "가".repeat(101)),
+                png.replace("png", "jpeg"), png.replace("png", "svg+xml"), image("png", 2401, 1),
+                png.replace("data:image/", "https://"), png.replace("src", "url"), "[]", "true",
+                "{\"src\":\"data:image/png;base64,AAAA\",\"alt\":\"설명\"}")) {
+            mvc.perform(post(ADMIN).header("Authorization", "Bearer ADMIN").contentType("application/json")
+                            .content(withImage(DRAFT, invalid))).andExpect(status().isBadRequest());
+        }
+        String padded = "{\"src\":\"data:image/png;base64," + "A".repeat(700000) + "\",\"alt\":\"설명\"}";
+        mvc.perform(post(ADMIN).header("Authorization", "Bearer ADMIN").contentType("application/json")
+                        .content(withImage(DRAFT, padded))).andExpect(status().isPayloadTooLarge());
+        verifyNoInteractions(audit);
+    }
+
+    private static org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder view(long id, UUID receipt) {
+        return post(PUBLIC + "/" + id + "/views").header("Origin", "https://geupddong.com")
+                .header("User-Agent", "Mozilla/5.0").contentType("application/json")
+                .content("{\"sessionId\":\"" + receipt + "\"}");
+    }
+
+    @Test void viewsCountPublishedNoticesOnceAndSortWithinSearchFilters() throws Exception {
+        var now = KoreanTime.now().minusMinutes(1);
+        for (int i = 1; i <= 4; i++) {
+            jdbc.update("INSERT INTO announcement (title,content,visible,published_at,updated_at) VALUES (?,?,?,?,?)",
+                    "공지 " + i, "본문", i != 3, i == 4 ? now.plusDays(1) : now, now);
+        }
+        var admin = decoder.decode("ADMIN");
+        var date = now.toLocalDate().toString();
+        mvc.perform(get(SEARCH)).andExpect(jsonPath("$.items[0].id").value(2));
+        mvc.perform(get(SEARCH).param("sort", "views")).andExpect(jsonPath("$.items[0].id").value(2));
+        mvc.perform(get(PUBLIC + "/1")).andExpect(jsonPath("$.viewCount").value(0));
+        mvc.perform(get(PUBLIC + "/1")).andExpect(jsonPath("$.viewCount").value(0));
+        var receipt = UUID.randomUUID();
+        for (int i = 0; i < 2; i++) {
+            mvc.perform(view(1, receipt)).andExpect(status().isNoContent())
+                    .andExpect(header().string("Cache-Control", "no-store"));
+        }
+        for (int id : List.of(3, 4, 5)) mvc.perform(view(id, UUID.randomUUID())).andExpect(status().isNotFound());
+        assertEquals(1, service.published(1).viewCount());
+        assertEquals(0, service.detail(admin, 1).version());
+        assertEquals(1, service.detail(admin, 1).viewCount());
+        mvc.perform(get(SEARCH).param("sort", "views")).andExpect(jsonPath("$.items[0].id").value(1))
+                .andExpect(jsonPath("$.items[0].viewCount").value(1)).andExpect(jsonPath("$.totalElements").value(2));
+        mvc.perform(get(SEARCH).param("sort", "views").param("q", "본문").param("from", date).param("to", date)
+                        .param("size", "1").param("page", "1"))
+                .andExpect(jsonPath("$.items[0].id").value(2)).andExpect(jsonPath("$.items[0].viewCount").value(0));
+        mvc.perform(get(SEARCH)).andExpect(jsonPath("$.items[0].id").value(2));
+        mvc.perform(get(SEARCH).param("sort", "desc")).andExpect(status().isBadRequest());
+        mvc.perform(get(SEARCH).param("sort", "views", "views")).andExpect(status().isBadRequest());
+        verifyNoInteractions(audit);
+    }
+
+    @Test void viewsRejectOtherOriginsAndOversizedEventsAndIgnoreRobots() throws Exception {
+        String path = PUBLIC + "/1/views";
+        mvc.perform(post(path).contentType("application/json").content("{}")).andExpect(status().isForbidden());
+        mvc.perform(post(path).header("Origin", ORIGIN).contentType("application/json").content("{}"))
+                .andExpect(status().isForbidden());
+        mvc.perform(post(path).header("Origin", "https://geupddong.com").header("User-Agent", "Googlebot")
+                .contentType("application/json").content("{}")).andExpect(status().isNoContent());
+        mvc.perform(view(1, UUID.randomUUID()).content("{}")).andExpect(status().isBadRequest());
+        mvc.perform(view(1, UUID.randomUUID()).content("x".repeat(1025))).andExpect(status().isPayloadTooLarge());
+        var views = new AnnouncementViews();
+        var receipt = UUID.randomUUID();
+        assertTrue(views.claim(receipt, 0));
+        assertFalse(views.claim(receipt, 1));
+        assertTrue(views.claim(receipt, 1_800_000));
+        for (int i = 1; i < 1000; i++) assertTrue(views.claim(UUID.randomUUID(), 1_800_000));
+        var blocked = assertThrows(org.springframework.web.server.ResponseStatusException.class,
+                () -> views.claim(UUID.randomUUID(), 1_800_001));
+        assertEquals(429, blocked.getStatusCode().value());
     }
 
     @Test void publicCacheIsInvalidatedAcrossInstancesOnCommittedEditsAndVisibilityChanges() {
