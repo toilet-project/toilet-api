@@ -70,7 +70,8 @@ class AnnouncementTest {
             var db = new DriverManagerDataSource("jdbc:h2:mem:" + UUID.randomUUID() + ";MODE=MySQL;DB_CLOSE_DELAY=-1", "sa", "");
             new ResourceDatabasePopulator(new ClassPathResource("db/migration/V47__home_announcements.sql"),
                     new ClassPathResource("db/migration/V50__announcement_revision.sql"),
-                    new ClassPathResource("db/migration/V51__announcement_image_and_views.sql")).execute(db);
+                    new ClassPathResource("db/migration/V51__announcement_image_and_views.sql"),
+                    new ClassPathResource("db/migration/V53__announcement_translations.sql")).execute(db);
             var jdbc = new JdbcTemplate(db);
             jdbc.execute("CREATE TABLE app_user(user_id BIGINT PRIMARY KEY,status VARCHAR(30),auth_version BIGINT)");
             jdbc.execute("CREATE TABLE user_role(user_id BIGINT,role VARCHAR(30))");
@@ -82,8 +83,13 @@ class AnnouncementTest {
         }
     }
 
+    private void resetNotices() {
+        jdbc.update("DELETE FROM announcement");
+        jdbc.execute("ALTER TABLE announcement ALTER COLUMN announcement_id RESTART WITH 1");
+    }
+
     @BeforeEach void setup() {
-        jdbc.execute("TRUNCATE TABLE announcement RESTART IDENTITY");
+        resetNotices();
         jdbc.update("UPDATE announcement_revision SET revision = revision + 1");
         jdbc.update("DELETE FROM app_user");
         jdbc.update("DELETE FROM user_role");
@@ -276,7 +282,7 @@ class AnnouncementTest {
         assertEquals(1, service.detail(decoder.decode("ADMIN"), 1).version());
 
         for (String edit : List.of("version=2", "title='편집한 제목'", "content='편집한 내용'")) {
-            jdbc.execute("TRUNCATE TABLE announcement RESTART IDENTITY");
+            resetNotices();
             launch.execute(db);
             jdbc.update("UPDATE announcement SET " + edit);
             var edited = service.published(1);
@@ -305,11 +311,49 @@ class AnnouncementTest {
         guide.execute(db);
         assertEquals(updated, service.detail(admin, 1));
         for (String edit : List.of("version=2", "visible=FALSE", "title='편집한 제목'", "content='편집한 내용'")) {
-            jdbc.execute("TRUNCATE TABLE announcement RESTART IDENTITY");
+            resetNotices();
             launch.execute(db);
             jdbc.update("UPDATE announcement SET " + edit);
             var edited = service.detail(admin, 1);
             guide.execute(db);
+            assertEquals(edited, service.detail(admin, 1));
+        }
+    }
+
+    @Test void localizedGuideUpdatesOnlyTheUntouchedVersionAndPreservesExistingTranslations() {
+        var launch = new ResourceDatabasePopulator(
+                new ClassPathResource("db/migration/V48__home_launch_announcement.sql"),
+                new ClassPathResource("db/migration/V49__retitle_home_launch_announcement.sql"),
+                new ClassPathResource("db/migration/V52__home_launch_guide.sql"));
+        var localize = new ResourceDatabasePopulator(new ClassPathResource("db/migration/V54__localized_home_guide.sql"));
+        var db = jdbc.getDataSource();
+        var admin = decoder.decode("ADMIN");
+        launch.execute(db);
+        var original = service.detail(admin, 1);
+        assertEquals(2, original.version());
+        localize.execute(db);
+        var localized = service.detail(admin, 1);
+        assertEquals(3, localized.version());
+        assertEquals(original.title(), localized.title());
+        assertEquals(original.publishedAt(), localized.publishedAt());
+        assertTrue(localized.content().contains("휴대폰에서는"));
+        assertEquals(AnnouncementTranslation.LANGUAGES, localized.translations().keySet());
+        for (var entry : localized.translations().entrySet()) {
+            var visible = service.published(1, entry.getKey());
+            assertEquals(entry.getValue().title(), visible.title());
+            assertEquals(entry.getValue().content(), visible.content());
+            assertNotEquals(localized.title(), visible.title());
+        }
+        localize.execute(db);
+        assertEquals(localized, service.detail(admin, 1));
+        for (String edit : List.of("UPDATE announcement SET version=3", "UPDATE announcement SET visible=FALSE",
+                "UPDATE announcement SET title='편집한 제목'", "UPDATE announcement SET content='편집한 내용'",
+                "INSERT INTO announcement_translation (announcement_id,locale,title,content) VALUES(1,'en','Edited','Body')")) {
+            resetNotices();
+            launch.execute(db);
+            jdbc.update(edit);
+            var edited = service.detail(admin, 1);
+            localize.execute(db);
             assertEquals(edited, service.detail(admin, 1));
         }
     }
@@ -445,6 +489,99 @@ class AnnouncementTest {
         var blocked = assertThrows(org.springframework.web.server.ResponseStatusException.class,
                 () -> views.claim(UUID.randomUUID(), 1_800_001));
         assertEquals(429, blocked.getStatusCode().value());
+    }
+
+    private static final String EN_JA = """
+            {"en":{"title":"  What's new  ","content":"First line\\r\\nDetails", "imageAlt":"Nearby toilets"},
+             "ja":{"title":"お知らせ","content":"使い方"}}
+            """;
+
+    private static String translated(String body, String translations) {
+        String json = body.strip();
+        return json.substring(0, json.length() - 1) + ",\"translations\":" + translations + "}";
+    }
+
+    @Test void localizedNoticesFallbackOnlyWhenMissingAndNeverExposeOtherLanguages() throws Exception {
+        var cookie = new Cookie("geupddong_access", "ADMIN");
+        String draft = translated(withImage(DRAFT, image("png", 1, 1)), EN_JA);
+        mvc.perform(post(ADMIN).cookie(cookie).header("Origin", ORIGIN).contentType("application/json").content(draft))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.translations.en.title").value("What's new"))
+                .andExpect(jsonPath("$.translations.en.content").value("First line\nDetails"))
+                .andExpect(jsonPath("$.translations.en.imageAlt").value("Nearby toilets"))
+                .andExpect(jsonPath("$.translations.ja.imageAlt").doesNotHaveJsonPath());
+        mvc.perform(get(PUBLIC + "/1").param("locale", "en")).andExpect(status().isNotFound());
+        mvc.perform(get(PUBLIC).param("locale", "ja")).andExpect(content().json("[]"));
+        mvc.perform(get(SEARCH).param("locale", "en").param("q", "details")).andExpect(jsonPath("$.totalElements").value(0));
+        mvc.perform(put(ADMIN + "/1").cookie(cookie).header("Origin", ORIGIN).contentType("application/json").content(PUBLISH))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.translations.ja.title").value("お知らせ"));
+        mvc.perform(get(ADMIN + "/1").cookie(cookie)).andExpect(jsonPath("$.translations.en.title").value("What's new"));
+        mvc.perform(get(ADMIN).cookie(cookie)).andExpect(jsonPath("$.items[0].translations").doesNotHaveJsonPath());
+        mvc.perform(get(PUBLIC + "/1").param("locale", "en"))
+                .andExpect(jsonPath("$.title").value("What's new")).andExpect(jsonPath("$.content").value("First line\nDetails"))
+                .andExpect(jsonPath("$.image.alt").value("Nearby toilets"))
+                .andExpect(jsonPath("$.translations").doesNotHaveJsonPath());
+        mvc.perform(get(PUBLIC + "/1").param("locale", "ja"))
+                .andExpect(jsonPath("$.title").value("お知らせ")).andExpect(jsonPath("$.image.alt").value("지도 예시"));
+        for (String language : List.of("ko", "zh-CN", "zh-TW", "zh-HK")) {
+            mvc.perform(get(PUBLIC + "/1").param("locale", language))
+                    .andExpect(jsonPath("$.title").value("공지")).andExpect(jsonPath("$.content").value("공개 본문"))
+                    .andExpect(jsonPath("$.image.alt").value("지도 예시"));
+        }
+        mvc.perform(get(SEARCH).param("locale", "en").param("q", "DETAILS").param("sort", "views"))
+                .andExpect(jsonPath("$.totalElements").value(1)).andExpect(jsonPath("$.items[0].title").value("What's new"));
+        mvc.perform(get(SEARCH).param("locale", "en").param("q", "공개 본문"))
+                .andExpect(jsonPath("$.totalElements").value(0));
+        mvc.perform(get(SEARCH).param("locale", "zh-CN").param("q", "공개 본문"))
+                .andExpect(jsonPath("$.totalElements").value(1)).andExpect(jsonPath("$.items[0].title").value("공지"));
+    }
+
+    @Test void translatedCacheEntriesAreIsolatedAndSuccessfulUpdatesReplaceOnlySubmittedTranslations() throws Exception {
+        String regionTitles = """
+                {"zh-CN":{"title":"新功能","content":"简体"},
+                 "zh-TW":{"title":"最新消息","content":"繁體"},
+                 "zh-HK":{"title":"新消息","content":"香港"}}
+                """;
+        String saved = translated(DRAFT.replace("false", "true"), regionTitles);
+        mvc.perform(post(ADMIN).header("Authorization", "Bearer ADMIN").contentType("application/json").content(saved))
+                .andExpect(status().isOk());
+        var titles = Map.of("ko", "공지", "en", "공지", "ja", "공지", "zh-CN", "新功能", "zh-TW", "最新消息", "zh-HK", "新消息");
+        for (var entry : titles.entrySet()) {
+            mvc.perform(get(PUBLIC).param("locale", entry.getKey()).param("size", "4"))
+                    .andExpect(status().isOk()).andExpect(jsonPath("$[0].title").value(entry.getValue()))
+                    .andExpect(jsonPath("$[0].translations").doesNotHaveJsonPath());
+            mvc.perform(get(SEARCH).param("locale", entry.getKey()))
+                    .andExpect(jsonPath("$.totalElements").value(1))
+                    .andExpect(jsonPath("$.items[0].title").value(entry.getValue()));
+        }
+        mvc.perform(put(ADMIN + "/1").header("Authorization", "Bearer ADMIN").contentType("application/json")
+                        .content(translated(PUBLISH, EN_JA)))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.translations.zh-CN").doesNotHaveJsonPath());
+        mvc.perform(put(ADMIN + "/1").header("Authorization", "Bearer ADMIN").contentType("application/json")
+                        .content(translated(PUBLISH, "{}"))).andExpect(status().isConflict());
+        mvc.perform(get(PUBLIC).param("locale", "en").param("size", "4")).andExpect(jsonPath("$[0].title").value("What's new"));
+        mvc.perform(get(SEARCH).param("locale", "ja")).andExpect(jsonPath("$.items[0].title").value("お知らせ"));
+        mvc.perform(get(SEARCH).param("locale", "zh-HK")).andExpect(jsonPath("$.items[0].title").value("공지"));
+        mvc.perform(put(ADMIN + "/1").header("Authorization", "Bearer ADMIN").contentType("application/json")
+                        .content(translated(PUBLISH.replace("0", "1"), "{}")))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.translations").isEmpty());
+        mvc.perform(get(SEARCH).param("locale", "ja")).andExpect(jsonPath("$.items[0].title").value("공지"));
+    }
+
+    @Test void rejectIncompleteTranslationPairsUnsupportedLanguagesAndRepeatedLocaleSelectors() throws Exception {
+        for (String translations : List.of("[]", "null", "{\"en\":null}", "{\"en\":{\"title\":\"hello\"}}",
+                EN_JA.replace("First line\\r\\nDetails", " "), EN_JA.replace("What's new", "가".repeat(101)),
+                EN_JA.replace("Nearby toilets", " "), EN_JA.replace("imageAlt", "photo"),
+                EN_JA.replace("\"en\"", "\"ja\""), EN_JA.replace("\"en\"", "\"ko\""),
+                EN_JA.replace("\"ja\"", "\"fr\""))) {
+            mvc.perform(post(ADMIN).header("Authorization", "Bearer ADMIN").contentType("application/json")
+                    .content(translated(DRAFT, translations))).andExpect(status().isBadRequest());
+        }
+        for (String path : List.of(PUBLIC, SEARCH, PUBLIC + "/1")) {
+            mvc.perform(get(path).param("locale", "")).andExpect(status().isBadRequest());
+            mvc.perform(get(path).param("locale", "fr")).andExpect(status().isBadRequest());
+            mvc.perform(get(path).param("locale", "en", "ja")).andExpect(status().isBadRequest());
+        }
+        verifyNoInteractions(audit);
     }
 
     @Test void publicCacheIsInvalidatedAcrossInstancesOnCommittedEditsAndVisibilityChanges() {

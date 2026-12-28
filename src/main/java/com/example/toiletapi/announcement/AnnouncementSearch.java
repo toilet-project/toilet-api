@@ -6,20 +6,30 @@ import java.util.Set;
 import java.util.regex.Pattern;
 import org.springframework.util.MultiValueMap;
 
-record AnnouncementSearch(int page, int size, String keyword, LocalDate from, LocalDate to, boolean byViews) {
-    private static final Set<String> PARAMETERS = Set.of("page", "size", "q", "from", "to", "sort");
+record AnnouncementSearch(int page, int size, String keyword, LocalDate from, LocalDate to, boolean byViews, String locale) {
+    private static final Set<String> PARAMETERS = Set.of("page", "size", "q", "from", "to", "sort", "locale");
     private static final Pattern INVALID_TEXT = Pattern.compile("[\\p{Cc}\\p{Cs}]");
 
     AnnouncementSearch(int page, int size, String keyword, LocalDate from, LocalDate to) {
-        this(page, size, keyword, from, to, false);
+        this(page, size, keyword, from, to, false, "ko");
     }
 
     static int recentSize(MultiValueMap<String, String> params) {
-        if (params.isEmpty()) return 20;
-        if (params.size() != 1 || !params.containsKey("size")) {
-            throw new IllegalArgumentException("조회 개수만 지정해 주세요.");
+        if (!Set.of("size", "locale").containsAll(params.keySet())) {
+            throw new IllegalArgumentException("조회 개수와 언어만 지정해 주세요.");
         }
-        return parse(params).size();
+        int size = number(params.getFirst("size"), 20);
+        if (size < 1 || size > 20 || (params.containsKey("size") && params.get("size").size() != 1)) {
+            throw new IllegalArgumentException("조회 개수는 1~20이어야 합니다.");
+        }
+        return size;
+    }
+
+    static String language(MultiValueMap<String, String> params) {
+        if (params.containsKey("locale") && params.get("locale").size() != 1) {
+            throw new IllegalArgumentException("공지 언어를 한 번만 지정해 주세요.");
+        }
+        return AnnouncementTranslation.locale(params.getFirst("locale"));
     }
 
     boolean firstPage() {
@@ -44,7 +54,7 @@ record AnnouncementSearch(int page, int size, String keyword, LocalDate from, Lo
         }
         String sort = params.getFirst("sort");
         if (sort != null && !sort.equals("views")) throw new IllegalArgumentException("정렬 조건을 확인해 주세요.");
-        return new AnnouncementSearch(page, size, keyword, from, to, "views".equals(sort));
+        return new AnnouncementSearch(page, size, keyword, from, to, "views".equals(sort), language(params));
     }
 
     // Match the browser's trim() for Unicode whitespace, including non-breaking spaces.
