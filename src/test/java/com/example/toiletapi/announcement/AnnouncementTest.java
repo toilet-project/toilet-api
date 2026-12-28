@@ -11,6 +11,7 @@ import com.example.toiletapi.auth.config.SecurityConfig;
 import com.example.toiletapi.auth.model.AuditAction;
 import com.example.toiletapi.auth.service.AuditLogService;
 import com.example.toiletapi.global.config.CorsConfig;
+import com.example.toiletapi.global.time.KoreanTime;
 import jakarta.servlet.http.Cookie;
 import java.time.Instant;
 import java.time.LocalDateTime;
@@ -44,6 +45,7 @@ import org.springframework.transaction.annotation.EnableTransactionManagement;
 @Import({SecurityConfig.class, CorsConfig.class, AnnouncementService.class, AnnouncementTest.Storage.class})
 class AnnouncementTest {
     private static final String PUBLIC = "/api/v1/announcements";
+    private static final String SEARCH = PUBLIC + "/search";
     private static final String ADMIN = "/api/admin/v1/announcements";
     private static final String ORIGIN = "https://admin.geupddong.com";
     private static final String DRAFT = """
@@ -157,10 +159,106 @@ class AnnouncementTest {
         assertEquals(20, rows.size());
         assertEquals(1, rows.getFirst().id());
         assertEquals(22, rows.get(1).id());
+        mvc.perform(get(SEARCH)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.page").value(0)).andExpect(jsonPath("$.size").value(8))
+                .andExpect(jsonPath("$.totalPages").value(3)).andExpect(jsonPath("$.totalElements").value(22))
+                .andExpect(jsonPath("$.items.length()").value(8)).andExpect(jsonPath("$.items[0].id").value(1))
+                .andExpect(jsonPath("$.items[1].id").value(22)).andExpect(jsonPath("$.items[0].content").doesNotExist())
+                .andExpect(jsonPath("$.items[0].version").doesNotExist()).andExpect(header().string("Cache-Control", "no-store"));
+        mvc.perform(get(SEARCH).param("page", "01").param("size", "20")).andExpect(status().isOk())
+                .andExpect(jsonPath("$.items.length()").value(2)).andExpect(jsonPath("$.items[0].id").value(3))
+                .andExpect(jsonPath("$.items[1].id").value(2)).andExpect(jsonPath("$.totalPages").value(2));
+        mvc.perform(get(SEARCH).param("page", "2147483647").param("size", "20")).andExpect(status().isOk())
+                .andExpect(jsonPath("$.items").isEmpty()).andExpect(jsonPath("$.totalElements").value(22));
         mvc.perform(get(ADMIN + "?size=10&page=2").header("Authorization", "Bearer ADMIN")).andExpect(status().isOk())
                 .andExpect(jsonPath("$.items.length()").value(3)).andExpect(jsonPath("$.items[0].id").value(3))
                 .andExpect(jsonPath("$.totalPages").value(3)).andExpect(jsonPath("$.totalElements").value(23));
         mvc.perform(get(ADMIN + "?size=51").header("Authorization", "Bearer ADMIN")).andExpect(status().isBadRequest());
+    }
+
+    @Test void futureAnnouncementsRemainPrivateUntilPublicationEvenWithAFutureDateFilter() throws Exception {
+        var future = KoreanTime.now().plusDays(1);
+        jdbc.update("INSERT INTO announcement (title, content, visible, published_at, updated_at) VALUES (?,?,?,?,?)",
+                "예정 공지", "내용", true, future, KoreanTime.now());
+        mvc.perform(get(PUBLIC)).andExpect(status().isOk()).andExpect(content().json("[]"));
+        mvc.perform(get(SEARCH).param("to", "9999-12-31")).andExpect(status().isOk())
+                .andExpect(jsonPath("$.totalElements").value(0)).andExpect(jsonPath("$.items").isEmpty());
+        mvc.perform(get(PUBLIC + "/1")).andExpect(status().isNotFound());
+        mvc.perform(get(ADMIN + "/1").header("Authorization", "Bearer ADMIN")).andExpect(status().isOk());
+    }
+
+    @Test void searchFiltersBothTextFieldsLiterallyAndIncludesTheFullKoreanCalendarDay() throws Exception {
+        var start = LocalDateTime.of(2025, 12, 28, 0, 0);
+        var end = start.plusDays(1).minusNanos(1000);
+        for (var time : List.of(start.minusNanos(1000), start, end, start.plusDays(1))) {
+            jdbc.update("INSERT INTO announcement (title, content, visible, published_at, updated_at) VALUES (?,?,?,?,?)",
+                    time.equals(start) ? "Home 100%" : "공지", time.equals(end) ? "HoMe_설명\\경로" : "Home",
+                    true, time, time);
+        }
+        jdbc.update("INSERT INTO announcement (title, content, visible, published_at, updated_at) VALUES (?,?,?,?,?)",
+                "Home 비공개", "HoMe_설명", false, start, start);
+        mvc.perform(get(SEARCH).param("q", "\uFEFF hOme\u00a0").param("from", "2025-12-28").param("to", "2025-12-28"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.totalElements").value(2))
+                .andExpect(jsonPath("$.items[0].id").value(3)).andExpect(jsonPath("$.items[1].id").value(2));
+        mvc.perform(get(SEARCH).param("q", "%")).andExpect(status().isOk())
+                .andExpect(jsonPath("$.totalElements").value(1)).andExpect(jsonPath("$.items[0].id").value(2));
+        for (String term : List.of("_", "\\", "설명")) {
+            mvc.perform(get(SEARCH).param("q", term)).andExpect(status().isOk())
+                    .andExpect(jsonPath("$.totalElements").value(1)).andExpect(jsonPath("$.items[0].id").value(3));
+        }
+        mvc.perform(get(SEARCH).param("q", "  ").param("from", "2025-12-29")).andExpect(status().isOk())
+                .andExpect(jsonPath("$.totalElements").value(1)).andExpect(jsonPath("$.items[0].id").value(4));
+        mvc.perform(get(SEARCH).param("to", "2025-12-27")).andExpect(status().isOk())
+                .andExpect(jsonPath("$.totalElements").value(1)).andExpect(jsonPath("$.items[0].id").value(1));
+        mvc.perform(get(SEARCH).param("from", "1000-01-01").param("to", "9999-12-31")).andExpect(status().isOk())
+                .andExpect(jsonPath("$.totalElements").value(4));
+        mvc.perform(get(SEARCH).param("q", "공개")).andExpect(status().isOk()).andExpect(jsonPath("$.items").isEmpty())
+                .andExpect(jsonPath("$.totalElements").value(0)).andExpect(jsonPath("$.totalPages").value(0));
+    }
+
+    @Test void searchRejectsAmbiguousOrOutOfBoundsParameters() throws Exception {
+        for (String key : List.of("q", "page", "size", "from", "to")) {
+            mvc.perform(get(SEARCH).param(key, "1", "1")).andExpect(status().isBadRequest());
+        }
+        for (String number : List.of("-1", "1.0", "", "2147483648")) {
+            mvc.perform(get(SEARCH).param("page", number)).andExpect(status().isBadRequest());
+        }
+        for (String date : List.of("", "0999-01-01", "2026-02-29", "2026-7-2", "2026-01-01T00:00:00")) {
+            mvc.perform(get(SEARCH).param("from", date)).andExpect(status().isBadRequest());
+        }
+        mvc.perform(get(SEARCH).param("to", "2025-01-01").param("from", "2025-01-02")).andExpect(status().isBadRequest());
+        mvc.perform(get(SEARCH).param("size", "0")).andExpect(status().isBadRequest());
+        mvc.perform(get(SEARCH).param("size", "21")).andExpect(status().isBadRequest());
+        mvc.perform(get(SEARCH).param("visible", "false")).andExpect(status().isBadRequest());
+        mvc.perform(get(SEARCH).param("q", "두\n줄")).andExpect(status().isBadRequest());
+        mvc.perform(get(SEARCH).param("q", "가".repeat(101))).andExpect(status().isBadRequest());
+        mvc.perform(get(SEARCH).param("q", "  " + "가".repeat(100) + " ")).andExpect(status().isOk());
+    }
+
+    @Test void migrationOnlyRetitlesTheUneditedSeedAndKeepsItsContentAndPublication() {
+        var launch = new ResourceDatabasePopulator(new ClassPathResource("db/migration/V48__home_launch_announcement.sql"));
+        var update = new ResourceDatabasePopulator(new ClassPathResource("db/migration/V49__retitle_home_launch_announcement.sql"));
+        var db = jdbc.getDataSource();
+        launch.execute(db);
+        launch.execute(db);
+        var original = service.published(1);
+        var duplicate = service.published(2);
+        update.execute(db);
+        var changed = service.published(1);
+        assertEquals("[업데이트]26.12.28 신규 기능 추가", changed.title());
+        assertEquals(original.content(), changed.content());
+        assertEquals(original.publishedAt(), changed.publishedAt());
+        assertEquals(duplicate, service.published(2));
+        assertEquals(1, service.detail(decoder.decode("ADMIN"), 1).version());
+
+        for (String edit : List.of("version=2", "title='편집한 제목'", "content='편집한 내용'")) {
+            jdbc.execute("TRUNCATE TABLE announcement RESTART IDENTITY");
+            launch.execute(db);
+            jdbc.update("UPDATE announcement SET " + edit);
+            var edited = service.published(1);
+            update.execute(db);
+            assertEquals(edited, service.published(1));
+        }
     }
 
     @Test void invalidInputsCannotPublishOrOverwrite() throws Exception {

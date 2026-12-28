@@ -9,6 +9,7 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.LocalDateTime;
 import java.time.OffsetDateTime;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -31,6 +32,7 @@ public class AnnouncementService {
     }
 
     public record Summary(long id, String title, OffsetDateTime publishedAt) { }
+    public record Page(List<Summary> items, int page, int size, long totalElements, long totalPages) { }
     public record Detail(long id, String title, OffsetDateTime publishedAt, String content) { }
     public record AdminSummary(long id, String title, boolean visible, OffsetDateTime publishedAt,
                                OffsetDateTime updatedAt, long version) { }
@@ -38,20 +40,52 @@ public class AnnouncementService {
                               OffsetDateTime updatedAt, long version, String content) { }
     public record AdminPage(List<AdminSummary> items, int page, int size, long totalElements, long totalPages) { }
 
+    private static final String SUMMARY = "SELECT announcement_id, title, published_at FROM announcement ";
+    private static final String PUBLIC = "WHERE visible = TRUE AND published_at <= ?";
+    private static final String NEWEST = " ORDER BY published_at DESC, announcement_id DESC";
+
+    private static Summary summary(ResultSet rs, int row) throws SQLException {
+        return new Summary(rs.getLong("announcement_id"), rs.getString("title"), time(rs, "published_at"));
+    }
+
     public List<Summary> recent() {
-        return jdbc.query("""
-                SELECT announcement_id, title, published_at FROM announcement
-                WHERE visible = TRUE AND published_at IS NOT NULL
-                ORDER BY published_at DESC, announcement_id DESC LIMIT 20
-                """, (rs, n) -> new Summary(rs.getLong("announcement_id"), rs.getString("title"), time(rs, "published_at")));
+        return jdbc.query(SUMMARY + PUBLIC + NEWEST + " LIMIT 20", AnnouncementService::summary, KoreanTime.now());
+    }
+
+    @Transactional(readOnly = true)
+    public Page search(AnnouncementSearch query) {
+        String where = PUBLIC;
+        List<Object> args = new ArrayList<>();
+        args.add(KoreanTime.now());
+        // DATETIME(6) stores Korean local time. Keep the date column available to the index.
+        if (query.from() != null) {
+            where += " AND published_at >= ?";
+            args.add(query.from().atStartOfDay());
+        }
+        if (query.to() != null) {
+            where += " AND published_at <= ?";
+            args.add(query.to().atTime(23, 59, 59, 999_999_000));
+        }
+        if (!query.keyword().isEmpty()) {
+            // LOCATE treats %, _ and backslashes as ordinary characters.
+            where += " AND (LOCATE(LOWER(?), LOWER(title)) > 0 OR LOCATE(LOWER(?), LOWER(content)) > 0)";
+            args.add(query.keyword());
+            args.add(query.keyword());
+        }
+        long total = jdbc.queryForObject("SELECT COUNT(*) FROM announcement " + where, Long.class, args.toArray());
+        long offset = (long) query.page() * query.size();
+        long pages = Math.ceilDiv(total, query.size());
+        if (offset >= total) return new Page(List.of(), query.page(), query.size(), total, pages);
+        args.add(query.size());
+        args.add(offset);
+        var items = jdbc.query(SUMMARY + where + NEWEST + " LIMIT ? OFFSET ?", AnnouncementService::summary, args.toArray());
+        return new Page(items, query.page(), query.size(), total, pages);
     }
 
     public Detail published(long id) {
-        return jdbc.query("""
-                SELECT announcement_id, title, published_at, content FROM announcement
-                WHERE announcement_id = ? AND visible = TRUE AND published_at IS NOT NULL
-                """, (rs, n) -> new Detail(id, rs.getString("title"), time(rs, "published_at"),
-                        rs.getString("content")), id).stream().findFirst().orElseThrow(AnnouncementService::notFound);
+        return jdbc.query("SELECT title, published_at, content FROM announcement " + PUBLIC + " AND announcement_id = ?",
+                (rs, n) -> new Detail(id, rs.getString("title"), time(rs, "published_at"), rs.getString("content")),
+                KoreanTime.now(), id).stream().findFirst().orElseThrow(AnnouncementService::notFound);
     }
 
     @Transactional(readOnly = true)
