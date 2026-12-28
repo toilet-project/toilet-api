@@ -63,6 +63,23 @@ public class ToiletTranslationRepository {
 
     public record MarkerName(long toiletId, String locale, String name) {}
 
+    public record DistrictName(long id, String name, String sourceName, String locale, String translation) {}
+
+    public List<DistrictName> findPublicDistrictNames(String code, Collection<Long> ids) {
+        if (ids.isEmpty()) return List.of();
+        return jdbc.query("""
+                SELECT t.toilet_id, t.name, ko.name AS source_name, tr.locale, tr.name AS translated_name
+                  FROM toilet t
+                  JOIN current_toilet_region r ON r.toilet_id=t.toilet_id AND r.sigungu_code=:code
+                  LEFT JOIN toilet_translation ko ON ko.toilet_id=t.toilet_id AND ko.locale='ko'
+                  LEFT JOIN toilet_translation tr ON tr.toilet_id=t.toilet_id
+                      AND tr.locale <> 'ko' AND tr.source_hash=ko.source_hash
+                 WHERE t.toilet_id IN (:ids) AND t.visibility_status='VISIBLE'
+                """, Map.of("code", code, "ids", ids), (rs, n) -> new DistrictName(
+                rs.getLong("toilet_id"), rs.getString("name"), rs.getString("source_name"),
+                rs.getString("locale"), rs.getString("translated_name")));
+    }
+
     public List<MarkerName> findCurrentMarkerNames(Collection<Long> toiletIds) {
         if (toiletIds == null || toiletIds.isEmpty()) return List.of();
         return jdbc.query("""

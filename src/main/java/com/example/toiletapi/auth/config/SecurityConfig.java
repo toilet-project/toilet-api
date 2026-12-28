@@ -49,6 +49,10 @@ public class SecurityConfig {
                         .requestMatchers(HttpMethod.GET, "/api/v1/profile-photos/**").permitAll()
                         .requestMatchers("/api/v1/data-status").permitAll()
                         .requestMatchers(HttpMethod.GET, "/api/v1/policies").permitAll()
+                        .requestMatchers(HttpMethod.GET, "/api/v1/growth/ranking").permitAll()
+                        .requestMatchers(HttpMethod.GET, "/api/v1/announcements", "/api/v1/announcements/search",
+                                "/api/v1/announcements/{id}").permitAll()
+                        .requestMatchers(HttpMethod.POST, "/api/v1/announcements/{id}/views").permitAll()
                         .requestMatchers("/api/v1/auth/login/**").permitAll()
                         .requestMatchers(HttpMethod.GET, "/api/v1/auth/mobile/config", "/api/v1/auth/mobile/login/**").permitAll()
                         .requestMatchers(HttpMethod.POST, "/api/v1/auth/mobile/exchange", "/api/v1/auth/mobile/refresh", "/api/v1/auth/mobile/logout").permitAll()

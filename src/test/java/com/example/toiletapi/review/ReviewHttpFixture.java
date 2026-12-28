@@ -80,7 +80,7 @@ public class ReviewHttpFixture {
             for(String file:new String[]{"V1__create_auth_data_model.sql","V2__create_toilet_report_and_coordinate_revision.sql",
                     "V4__create_user_notification.sql","V5__create_coordinate_quality_review.sql","V7__create_policy_consent_model.sql",
                     "V11__account_withdrawal_retention.sql","V12__create_location_reviews.sql","V13__social_profile_photos.sql",
-                    "V34__prepare_email_encryption.sql","V36__toilet_engagement.sql"})
+                    "V34__prepare_email_encryption.sql","V36__toilet_engagement.sql","V46__ranking_publication.sql"})
                 new ResourceDatabasePopulator(new ClassPathResource("db/migration/"+file)).execute(ds);
             for(int id=1;id<=7;id++) {
                 jdbc.update("INSERT INTO app_user(user_id,status,display_name) VALUES(?,'ACTIVE',?)",id,"가상 검증 사용자 "+id);

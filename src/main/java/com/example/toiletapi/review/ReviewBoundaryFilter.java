@@ -20,6 +20,7 @@ public class ReviewBoundaryFilter extends OncePerRequestFilter {
         String path=request.getRequestURI();
         return !path.equals("/api/v1/reviews") && !path.startsWith("/api/v1/reviews/")
                 && !path.equals("/api/admin/v1/reviews") && !path.startsWith("/api/admin/v1/reviews/")
+                && !path.equals("/api/v1/toilets/reviews/summaries")
                 && !path.matches("/api/v1/toilets/[0-9]+/reviews(?:/summary)?");
     }
     @Override protected void doFilterInternal(HttpServletRequest request,HttpServletResponse response,FilterChain chain) throws ServletException,IOException {

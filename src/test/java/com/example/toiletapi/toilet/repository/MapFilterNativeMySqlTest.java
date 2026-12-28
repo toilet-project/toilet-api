@@ -5,6 +5,7 @@ import com.example.toiletapi.auth.support.NativeMySqlFixture;
 import java.math.BigDecimal;
 import java.util.List;
 import java.util.Map;
+import java.util.stream.Collectors;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.AfterAll;
@@ -111,6 +112,20 @@ class MapFilterNativeMySqlTest {
         var clusters = repository.findFilteredClustersByBounds(new BigDecimal("37.50"), new BigDecimal("37.55"),
                 new BigDecimal("127.00"), new BigDecimal("127.05"), new BigDecimal("0.01"), 15);
         assertEquals(2, clusters.stream().mapToLong(ToiletClusterProjection::getToiletCount).sum());
+    }
+
+    @Test void boundedPointsMatchVisibleCellMarkersWithoutNames() {
+        jdbc.update("UPDATE toilet SET latitude=37.50,longitude=127.05 WHERE toilet_id=1");
+        jdbc.update("UPDATE toilet SET latitude=37.55,longitude=127.00 WHERE toilet_id=2");
+        var points = repository.findMapCellPoints(new BigDecimal("37.50"), new BigDecimal("37.55"),
+                new BigDecimal("127.00"), new BigDecimal("127.05"));
+        var markers = repository.findMarkerRowsByBounds(new BigDecimal("37.50"), new BigDecimal("37.55"),
+                new BigDecimal("127.00"), new BigDecimal("127.05"));
+        assertEquals(6, points.size());
+        assertEquals(markers.stream().map(row -> List.of(row.getId(), row.getLatitude(), row.getLongitude(),
+                        row.getFilterFlags())).collect(Collectors.toSet()),
+                points.stream().map(row -> List.of(row.getId(), row.getLatitude(), row.getLongitude(),
+                        row.getFilterFlags())).collect(Collectors.toSet()));
     }
 
     @Test void allMasksUseAndAndClustersCountOnlyMatchingRows() {

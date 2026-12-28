@@ -24,8 +24,9 @@ public final class MapFilterSql {
                AND t.longitude BETWEEN :westLng AND :eastLng
             """;
     public static final String REQUIRED_FLAGS = " AND (" + FLAGS + " & :filterFlags) = :filterFlags ";
-    public static final String PUBLIC_POINTS = "SELECT t.toilet_id AS id, t.latitude AS latitude, t.longitude AS longitude, "
-            + FLAGS + " AS filterFlags " + FROM + """
+    public static final String POINTS = "SELECT t.toilet_id AS id, t.latitude AS latitude, t.longitude AS longitude, "
+            + FLAGS + " AS filterFlags " + FROM;
+    public static final String PUBLIC_POINTS = POINTS + """
              WHERE t.visibility_status='VISIBLE'
                AND t.latitude BETWEEN 32 AND 40 AND t.longitude BETWEEN 124 AND 132
              ORDER BY t.toilet_id

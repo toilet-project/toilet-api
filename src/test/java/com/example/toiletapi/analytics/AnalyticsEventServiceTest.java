@@ -21,6 +21,25 @@ class AnalyticsEventServiceTest {
 
     private static final String SECRET = "12345678901234567890123456789012";
 
+    @Test
+    void countsMapAndHomeSeparatelyWithoutRecordingSearchOrLocation() {
+        AnalyticsRepository repository = mock(AnalyticsRepository.class);
+        AnalyticsEventService service = new AnalyticsEventService(repository, Clock.systemUTC(), true, SECRET);
+        String[][] cases = {
+            {"/", "/"}, {"/ja", "/"}, {"/map", "/map"}, {"/en/map/?q=station", "/map"},
+            {"/zh-cn/map#review-test=36,127", "/map"}, {"/zh-hk/map?tab=account&report=12", "/map"},
+            {"/map/12", "/other"}, {"/unknown/map", "/other"}
+        };
+        for (String[] item : cases) {
+            service.collect(new AnalyticsEventRequest("page_view", item[0], null, null, null, null,
+                    "safe-session-test", null, null, false, null, null, null),
+                    request("https://geupddong.com", "203.0.113.1", "Chrome/140 Safari/537.36", "", "KR"));
+        }
+        var rows = ArgumentCaptor.forClass(AnalyticsRepository.EventRow.class);
+        verify(repository, times(cases.length)).insert(rows.capture());
+        for (int i = 0; i < cases.length; i++) assertEquals(cases[i][1], rows.getAllValues().get(i).pageKey());
+    }
+
     @Test void entryEvidenceIsBoundedAndNeverOverrulesAnActualSource() {
         AnalyticsRepository repository=mock(AnalyticsRepository.class);
         AnalyticsEventService service=new AnalyticsEventService(repository,Clock.systemUTC(),true,SECRET);

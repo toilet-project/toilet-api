@@ -1,6 +1,7 @@
 package com.example.toiletapi.review;
 
 import java.time.LocalDate;
+import java.util.List;
 import jakarta.servlet.http.HttpServletRequest;
 import com.example.toiletapi.auth.controller.AuthenticatedMutationBoundary;
 import org.springframework.format.annotation.DateTimeFormat;
@@ -47,6 +48,10 @@ public class ReviewController {
     public Page publicPage(@PathVariable long id,@RequestParam(required=false) String cursor,@RequestParam(defaultValue="10") int size) {return service.publicPage(id,cursor,size);}
     @GetMapping("/api/v1/toilets/{id}/reviews/summary")
     public Summary summary(@PathVariable long id) {return service.summary(id);}
+    @GetMapping("/api/v1/toilets/reviews/summaries")
+    public List<ListSummary> summaries(@RequestParam("ids") List<Long> ids) {
+        return service.summaries(ids);
+    }
     private static ReviewService.Actor actor(Jwt jwt) {
         try {
             long id=Long.parseLong(jwt.getSubject());Number version=jwt.getClaim("auth_version");

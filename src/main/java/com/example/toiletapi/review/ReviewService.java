@@ -144,6 +144,13 @@ public class ReviewService {
         settings.requireEnabled();repository.facility(toilet,false).orElseThrow(ReviewService::notFound);
         return repository.summary(toilet,local(clock.instant()));
     }
+    @Transactional(readOnly=true)
+    public List<ListSummary> summaries(List<Long> ids) {
+        settings.requireEnabled();
+        if (ids == null || ids.isEmpty() || ids.size() > 20 || ids.stream().anyMatch(id -> id == null || id < 1))
+            throw new IllegalArgumentException("화장실 번호를 1개에서 20개까지 지정해 주세요.");
+        return repository.summaries(ids.stream().distinct().toList());
+    }
     private ReviewRepository.Row manageable(Actor actor,long id,Long version) {
         var row=repository.find(id).orElseThrow(ReviewService::notFound);
         if(!Objects.equals(row.authorId(),actor.id()) || row.detached())throw notFound();

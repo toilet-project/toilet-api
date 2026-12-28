@@ -27,12 +27,12 @@ class PolicyConsentServiceTest {
     private final UserPolicyConsentRepository consentRepository = mock(UserPolicyConsentRepository.class);
     private final AppUserRepository userRepository = mock(AppUserRepository.class);
     private final PolicyConsentService service = new PolicyConsentService(
-            policyRepository, consentRepository, userRepository);
+            policyRepository, consentRepository, userRepository, true);
 
     @Test
     void reportsMissingRequiredPolicies() {
         PolicyDocument terms = policy(1L, PolicyKey.SERVICE_TERMS);
-        when(policyRepository.findAllByActiveTrueAndRequiredTrueOrderByPolicyKeyAsc()).thenReturn(List.of(terms));
+        when(policyRepository.findAllByActiveTrueOrderByRequiredDescPolicyKeyAsc()).thenReturn(List.of(terms));
         when(consentRepository.findAllByUserIdAndWithdrawnAtIsNull(10L)).thenReturn(List.of());
 
         var result = service.status(10L);
@@ -43,12 +43,37 @@ class PolicyConsentServiceTest {
     }
 
     @Test
+    void disabledGrowthOrMissingSnapshotStillAllowsWithdrawal() throws Exception {
+        AppUser user = persistedUser();
+        user.activateAfterConsent();
+        PolicyDocument policy = policy(8L, PolicyKey.RANKING_PUBLICATION);
+        when(policy.isRequired()).thenReturn(false);
+        when(policy.isActive()).thenReturn(true);
+        when(policy.getEffectiveAt()).thenReturn(java.time.LocalDate.of(2020, 1, 1));
+        when(policyRepository.findAllByActiveTrueOrderByRequiredDescPolicyKeyAsc()).thenReturn(List.of(policy));
+        when(userRepository.lockById(10L)).thenReturn(Optional.of(user));
+        var disabled = new PolicyConsentService(policyRepository, consentRepository, userRepository, false);
+        assertThat(disabled.status(10L).rankingConsentMissing()).isFalse();
+        for (var target : List.of(disabled, service)) {
+            assertThatThrownBy(() -> target.changeRanking(10L, 0, true, "1.0", "10", "사용자"))
+                    .isInstanceOfSatisfying(org.springframework.web.server.ResponseStatusException.class,
+                            error -> assertThat(error.getStatusCode()).isEqualTo(org.springframework.http.HttpStatus.SERVICE_UNAVAILABLE));
+            var consent = UserPolicyConsent.agree(user, policy, com.example.toiletapi.policy.model.ConsentSource.RANKING_SETTINGS);
+            when(consentRepository.findAllByUserIdAndWithdrawnAtIsNull(10L)).thenReturn(List.of(consent));
+            var off = target.changeRanking(10L, 0, false, "1.0", "10", "이전 닉네임");
+            assertThat(off.agreed()).isFalse();
+            assertThat(off.enabled()).isFalse();
+            assertThat(consent.getWithdrawnAt()).isNotNull();
+        }
+    }
+
+    @Test
     void rejectsIncompleteRequiredConsent() throws Exception {
         AppUser user = persistedUser();
         PolicyDocument terms = policy(1L, PolicyKey.SERVICE_TERMS);
         PolicyDocument privacy = policy(2L, PolicyKey.PRIVACY_COLLECTION);
         when(userRepository.findById(10L)).thenReturn(Optional.of(user));
-        when(policyRepository.findAllByActiveTrueAndRequiredTrueOrderByPolicyKeyAsc())
+        when(policyRepository.findAllByActiveTrueOrderByRequiredDescPolicyKeyAsc())
                 .thenReturn(List.of(terms, privacy));
 
         assertThatThrownBy(() -> service.agree(10L, Set.of(PolicyKey.SERVICE_TERMS)))
@@ -65,7 +90,7 @@ class PolicyConsentServiceTest {
                 policy(3L, PolicyKey.AGE_14_PLUS));
         List<UserPolicyConsent> stored = new ArrayList<>();
         when(userRepository.findById(10L)).thenReturn(Optional.of(user));
-        when(policyRepository.findAllByActiveTrueAndRequiredTrueOrderByPolicyKeyAsc()).thenReturn(required);
+        when(policyRepository.findAllByActiveTrueOrderByRequiredDescPolicyKeyAsc()).thenReturn(required);
         when(consentRepository.findAllByUserIdAndWithdrawnAtIsNull(10L)).thenAnswer(ignored -> List.copyOf(stored));
         when(consentRepository.findByUserIdAndPolicyDocumentId(Mockito.eq(10L), any())).thenReturn(Optional.empty());
         when(consentRepository.save(any())).thenAnswer(invocation -> {

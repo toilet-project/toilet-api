@@ -115,6 +115,20 @@ public class ReviewRepository {
         sql.append(" ORDER BY r.created_at DESC,r.review_id DESC LIMIT ?");args.add(size+1);
         return jdbc.query(sql.toString(),ROW,args.toArray());
     }
+    // Count review IDs, not the left-joined facility row. A missing ID must
+    // never distinguish a hidden facility from a nonexistent one.
+    List<ReviewModels.ListSummary> summaries(List<Long> ids) {
+        String placeholders = String.join(",", java.util.Collections.nCopies(ids.size(), "?"));
+        return jdbc.query("""
+                SELECT t.toilet_id, COUNT(r.review_id), AVG(r.satisfaction),
+                       AVG((r.satisfaction + r.cleanliness) / 2.0)
+                  FROM toilet t LEFT JOIN toilet_review r ON r.toilet_id = t.toilet_id
+                 WHERE t.visibility_status = 'VISIBLE' AND t.toilet_id IN (%s)
+                 GROUP BY t.toilet_id ORDER BY t.toilet_id
+                """.formatted(placeholders),
+                (rs, n) -> new ReviewModels.ListSummary(rs.getLong(1), rs.getLong(2),
+                        rounded(rs.getObject(3)), rounded(rs.getObject(4))), ids.toArray());
+    }
     ReviewModels.Summary summary(long toilet, LocalDateTime now) {
         var sums = jdbc.queryForMap("""
                 SELECT COUNT(*) AS n,AVG(satisfaction) AS rating,AVG((satisfaction+cleanliness)/2.0) AS average_rating,

@@ -17,10 +17,12 @@ import com.example.toiletapi.global.exception.ToiletNotFoundException;
 import com.example.toiletapi.toilet.dto.ToiletDetailResponse;
 import com.example.toiletapi.toilet.dto.ToiletRegionResponse;
 import com.example.toiletapi.toilet.dto.ToiletMapResponse;
+import com.example.toiletapi.toilet.dto.ToiletMapCellBatch;
 import com.example.toiletapi.toilet.dto.ToiletMapSearchResponse;
 import com.example.toiletapi.toilet.dto.ToiletTranslationResponse;
 import com.example.toiletapi.toilet.service.ToiletService;
 import com.example.toiletapi.toilet.service.MapClusterSourceAuth;
+import java.math.BigDecimal;
 import java.util.List;
 import java.time.Instant;
 import java.util.Map;
@@ -100,8 +102,67 @@ class ToiletControllerTest {
                         .param("westLng", "127.00").param("eastLng", "127.05"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.toilets[0].translations.en.name").value("Cultural Center"))
+                .andExpect(jsonPath("$.toilets[0].translations.en.roadAddress").hasJsonPath())
                 .andExpect(jsonPath("$.toilets[0].translations.en.roadAddress").isEmpty());
         verify(toiletService).getMapCellMarkers(any(), any(), any(), any());
+    }
+
+    @Test
+    void optInCellBatchKeepsCountsGroupNamesAndZeroFlagsWithoutAddressKeys() throws Exception {
+        var marker = new ToiletMapCellBatch.Marker(101L, "문화원", "공중화장실", 37.52, 127.02,
+                5L, "문화원 앞", Map.of("en", "Center entrance"),
+                Map.of("en", new ToiletMapCellBatch.Translation("Cultural Center")), 0, 3);
+        when(toiletService.getMapCellBatch(any(), any(), any(), any())).thenReturn(ToiletMapCellBatch.of(List.of(marker)));
+        mockMvc.perform(get("/api/v1/toilets/map-cell").param("batch", "true")
+                        .param("southLat", "37.50").param("northLat", "37.60")
+                        .param("westLng", "127.00").param("eastLng", "127.15"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.meta.display_type").value("MARKER"))
+                .andExpect(jsonPath("$.meta.map_level").value(8))
+                .andExpect(jsonPath("$.meta.total_count").value(1))
+                .andExpect(jsonPath("$.meta.result_count").value(1))
+                .andExpect(jsonPath("$.toilets[0].translations.en.name").value("Cultural Center"))
+                .andExpect(jsonPath("$.toilets[0].translations.en.roadAddress").doesNotHaveJsonPath())
+                .andExpect(jsonPath("$.toilets[0].translations.en.jibunAddress").doesNotHaveJsonPath())
+                .andExpect(jsonPath("$.toilets[0].displayGroupTranslations.en").value("Center entrance"))
+                .andExpect(jsonPath("$.toilets[0].filterFlags").value(0))
+                .andExpect(jsonPath("$.toilets[0].filterSchema").value(3));
+        verify(toiletService).getMapCellBatch(new BigDecimal("37.50"), new BigDecimal("37.60"),
+                new BigDecimal("127.00"), new BigDecimal("127.15"));
+    }
+
+    @Test
+    void mapCellPointsExposeOnlyPublicTuplesAndVersion() throws Exception {
+        when(toiletService.getMapCellPoints(any(), any(), any(), any()))
+                .thenReturn(List.of(new double[] {101, 37.52, 127.02, 127}));
+
+        mockMvc.perform(get("/api/v1/toilets/map-cell-points")
+                        .param("southLat", "37.50").param("northLat", "37.60")
+                        .param("westLng", "127.00").param("eastLng", "127.15"))
+                .andExpect(status().isOk())
+                .andExpect(header().string("X-Map-Filter-Schema", "3"))
+                .andExpect(header().string("X-Map-Point-Count", "1"))
+                .andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(jsonPath("$.length()").value(1))
+                .andExpect(jsonPath("$[0].length()").value(4))
+                .andExpect(jsonPath("$[0][0]").value(101))
+                .andExpect(jsonPath("$[0][1]").value(37.52))
+                .andExpect(jsonPath("$[0][2]").value(127.02))
+                .andExpect(jsonPath("$[0][3]").value(127));
+        verify(toiletService).getMapCellPoints(new BigDecimal("37.50"), new BigDecimal("37.60"),
+                new BigDecimal("127.00"), new BigDecimal("127.15"));
+    }
+
+    @Test
+    void mapCellPointsRequireAllBoundsAndReturnAnArrayForAnEmptyCell() throws Exception {
+        mockMvc.perform(get("/api/v1/toilets/map-cell-points")).andExpect(status().isBadRequest());
+        mockMvc.perform(get("/api/v1/toilets/map-cell-points")
+                        .param("southLat", "37.50").param("northLat", "37.55")
+                        .param("westLng", "127.00").param("eastLng", "127.05"))
+                .andExpect(status().isOk())
+                .andExpect(header().string("X-Map-Point-Count", "0"))
+                .andExpect(jsonPath("$").isArray())
+                .andExpect(jsonPath("$.length()").value(0));
     }
 
     @Test
