@@ -298,9 +298,9 @@ class AnnouncementTest {
         guide.execute(db);
         var updated = service.detail(admin, 1);
         assertEquals(original.publishedAt(), updated.publishedAt());
-        assertEquals(original.title(), updated.title());
+        assertEquals("[업데이트]26.12.28 급똥 홈이 생겼어요", updated.title());
         assertEquals(2, updated.version());
-        assertTrue(updated.content().contains("](/home-map.svg)"));
+        assertTrue(updated.content().contains("](/notices/home-20261228/nearest.png)"));
         assertEquals(revision + 1, jdbc.queryForObject("SELECT revision FROM announcement_revision", Long.class));
         guide.execute(db);
         assertEquals(updated, service.detail(admin, 1));
