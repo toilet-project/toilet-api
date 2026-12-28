@@ -90,7 +90,7 @@ public class GrowthService {
 
     public GrowthService(JdbcTemplate jdbc, PolicyConsentService policies, boolean enabled, Clock clock) {
         this.jdbc = jdbc; this.policies = policies; this.enabled = enabled; this.clock = clock;
-        this.rankings = new PublicGrowthRankingRepository(jdbc);
+        this.rankings = new PublicGrowthRankingRepository(jdbc, clock);
     }
 
     /** For offline backup replay after the corresponding review author links have been removed. */
@@ -435,12 +435,12 @@ public class GrowthService {
         return new HistoryPage(items,total,page,size);
     }
 
-    @Transactional(readOnly = true)
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     public PublicGrowthRankingRepository.Ranking ranking(Actor viewer) {
         return ranking(viewer, PublicGrowthRankingRepository.Range.TOP);
     }
 
-    @Transactional(readOnly = true)
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     public PublicGrowthRankingRepository.Ranking ranking(Actor viewer, PublicGrowthRankingRepository.Range range) {
         if (viewer != null) requireActor(viewer, false);
         if (!enabled) return new PublicGrowthRankingRepository.Ranking(List.of(), null);

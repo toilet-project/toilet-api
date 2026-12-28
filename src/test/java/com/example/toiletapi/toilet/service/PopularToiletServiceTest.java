@@ -13,20 +13,34 @@ import com.example.toiletapi.toilet.translation.ToiletTranslationRepository;
 import com.example.toiletapi.toilet.translation.ToiletTranslationService;
 import java.time.Clock;
 import java.time.Instant;
+import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.IntStream;
 import java.util.stream.LongStream;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.RowMapper;
 import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 
 class PopularToiletServiceTest {
+    private static final class TestClock extends Clock {
+        private Instant now = Instant.parse("2026-11-30T15:00:00Z");
+        @Override public ZoneId getZone() { return ZoneOffset.UTC; }
+        @Override public Clock withZone(ZoneId zone) { return Clock.fixed(now, zone); }
+        @Override public Instant instant() { return now; }
+    }
+    private final TestClock clock = new TestClock();
     private JdbcTemplate db;
     private PopularToiletService service;
 
@@ -47,9 +61,11 @@ class PopularToiletServiceTest {
     }
 
     private PopularToiletService service(boolean engagement, boolean reviews) {
-        var named = new NamedParameterJdbcTemplate(db);
+        return service(new NamedParameterJdbcTemplate(db), engagement, reviews);
+    }
+
+    private PopularToiletService service(NamedParameterJdbcTemplate named, boolean engagement, boolean reviews) {
         var translations = new ToiletTranslationService(new ToiletTranslationRepository(named));
-        var clock = Clock.fixed(Instant.parse("2026-11-30T15:00:00Z"), ZoneOffset.UTC);
         return new PopularToiletService(named, translations, clock,
                 new EngagementConfiguration.Settings(engagement, "a".repeat(32), Set.of()),
                 new ReviewConfiguration.ReviewSettings(reviews, 60, 10));
@@ -113,6 +129,119 @@ class PopularToiletServiceTest {
         var result = service.popular("11110");
         for (var ranking : List.of(result.views(), result.reviews(), result.likes())) {
             assertEquals(LongStream.rangeClosed(1, 10).boxed().toList(), ranking.stream().map(Item::id).toList());
+        }
+    }
+
+    @Test
+    void aggregateExpiresAfterOneMinuteOrAtKoreanMidnightAndNeverCrossesDistricts() {
+        facility(1);
+        db.update("INSERT INTO toilet_view_daily VALUES(1,'2026-12-01',2),(1,'2026-12-02',3)");
+        clock.now = Instant.parse("2026-12-01T14:58:50Z");
+        assertEquals(2, service.popular("11110").views().getFirst().count());
+        db.update("UPDATE toilet_view_daily SET views=7 WHERE view_date='2026-12-01'");
+        clock.now = clock.now.plusSeconds(59);
+        assertEquals(2, service.popular("11110").views().getFirst().count());
+        assertTrue(service.popular("22220").views().isEmpty());
+        clock.now = clock.now.plusSeconds(1);
+        assertEquals(7, service.popular("11110").views().getFirst().count());
+        clock.now = clock.now.plusSeconds(10);
+        assertEquals(10, service.popular("11110").views().getFirst().count());
+    }
+
+    @Test
+    void eachHitRechecksPublicDistrictAndCurrentNamesAcrossAllMetrics() {
+        db.update("INSERT INTO app_user VALUES(1,'ACTIVE')");
+        for (int id = 1; id <= 4; id++) {
+            facility(id);
+            db.update("INSERT INTO toilet_view_daily VALUES(?,'2026-12-01',1)", id);
+            db.update("INSERT INTO toilet_review VALUES(?,3,4)", id);
+            db.update("INSERT INTO toilet_like VALUES(?,1)", id);
+        }
+        db.update("INSERT INTO toilet_translation VALUES(1,'ko','시설1','a'),(1,'en','Old','a')");
+        var first = service.popular("11110");
+        assertEquals(Map.of("en", "Old"), first.views().getFirst().translations());
+        db.update("UPDATE toilet SET name='새 이름' WHERE toilet_id=1");
+        db.update("UPDATE toilet SET visibility_status='HIDDEN' WHERE toilet_id=2");
+        db.update("DELETE FROM toilet WHERE toilet_id=3");
+        db.update("UPDATE current_toilet_region SET sigungu_code='22220' WHERE toilet_id=4");
+        var updated = service.popular("11110");
+        for (var items : List.of(updated.views(), updated.reviews(), updated.likes())) {
+            assertEquals(List.of(1L), items.stream().map(Item::id).toList());
+            assertEquals("새 이름", items.getFirst().name());
+            assertTrue(items.getFirst().translations().isEmpty());
+        }
+        db.update("UPDATE toilet_translation SET name='새 이름',source_hash='b' WHERE locale='ko'");
+        assertTrue(service.popular("11110").views().getFirst().translations().isEmpty());
+        db.update("UPDATE toilet_translation SET name='New',source_hash='b' WHERE locale='en'");
+        assertEquals(Map.of("en", "New"), service.popular("11110").views().getFirst().translations());
+    }
+
+    @Test
+    void concurrentReadersShareOneAggregateButEachChecksPublicNamesOnce() throws Exception {
+        facility(1);
+        db.update("INSERT INTO toilet_view_daily VALUES(1,'2026-12-01',5)");
+        var aggregateQueries = new AtomicInteger();
+        var markerQueries = new AtomicInteger();
+        var jdbc = new NamedParameterJdbcTemplate(db) {
+            @Override
+            public <T> List<T> query(String sql, Map<String, ?> params, RowMapper<T> mapper) {
+                if (params.containsKey("today")) aggregateQueries.incrementAndGet();
+                else markerQueries.incrementAndGet();
+                return super.query(sql, params, mapper);
+            }
+        };
+        var subject = service(jdbc, true, true);
+        var ready = new CountDownLatch(8);
+        try (var workers = Executors.newFixedThreadPool(8)) {
+            var results = IntStream.range(0, 8).mapToObj(i -> workers.submit(() -> {
+                ready.countDown();
+                assertTrue(ready.await(5, TimeUnit.SECONDS));
+                return subject.popular("11110");
+            })).toList();
+            for (var result : results) assertEquals(5, result.get(15, TimeUnit.SECONDS).views().getFirst().count());
+        }
+        assertEquals(1, aggregateQueries.get());
+        assertEquals(8, markerQueries.get());
+    }
+
+    @Test
+    void evenEmptyDistrictsUseABoundedLeastRecentlyUsedCache() {
+        var calls = new AtomicInteger();
+        var jdbc = new NamedParameterJdbcTemplate(db) {
+            @Override
+            public <T> List<T> query(String sql, Map<String, ?> params, RowMapper<T> mapper) {
+                calls.incrementAndGet();
+                return List.of();
+            }
+        };
+        var subject = service(jdbc, true, true);
+        for (int i = 10000; i < 10512; i++) subject.popular(Integer.toString(i));
+        subject.popular("10000"); // Keep the first district hot.
+        subject.popular("10512");
+        subject.popular("10000");
+        assertEquals(513, calls.get());
+        subject.popular("10001");
+        assertEquals(514, calls.get());
+    }
+
+    @Test
+    void failedLoadsCanBeRetriedAndInvalidEngagementConfigurationDoesNotExposeMetrics() {
+        facility(1);
+        db.update("INSERT INTO toilet_view_daily VALUES(1,'2026-12-01',5)");
+        db.update("INSERT INTO toilet_review VALUES(1,4,5)");
+        db.execute("ALTER TABLE toilet_view_daily RENAME TO offline_views");
+        assertThrows(org.springframework.dao.DataAccessException.class, () -> service.popular("11110"));
+        db.execute("ALTER TABLE offline_views RENAME TO toilet_view_daily");
+        assertEquals(5, service.popular("11110").views().getFirst().count());
+        var named = new NamedParameterJdbcTemplate(db);
+        var limited = new PopularToiletService(named, new ToiletTranslationService(new ToiletTranslationRepository(named)),
+                clock, new EngagementConfiguration.Settings(true, "short", Set.of()),
+                new ReviewConfiguration.ReviewSettings(true, 60, 10));
+        for (int request = 0; request < 2; request++) {
+            var result = limited.popular("11110");
+            assertTrue(result.views().isEmpty());
+            assertTrue(result.likes().isEmpty());
+            assertEquals(1, result.reviews().size());
         }
     }
 

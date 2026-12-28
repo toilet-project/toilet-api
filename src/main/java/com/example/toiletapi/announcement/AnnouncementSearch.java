@@ -10,6 +10,18 @@ record AnnouncementSearch(int page, int size, String keyword, LocalDate from, Lo
     private static final Set<String> PARAMETERS = Set.of("page", "size", "q", "from", "to");
     private static final Pattern INVALID_TEXT = Pattern.compile("[\\p{Cc}\\p{Cs}]");
 
+    static int recentSize(MultiValueMap<String, String> params) {
+        if (params.isEmpty()) return 20;
+        if (params.size() != 1 || !params.containsKey("size")) {
+            throw new IllegalArgumentException("조회 개수만 지정해 주세요.");
+        }
+        return parse(params).size();
+    }
+
+    boolean firstPage() {
+        return page == 0 && keyword.isEmpty() && from == null && to == null;
+    }
+
     static AnnouncementSearch parse(MultiValueMap<String, String> params) {
         if (!PARAMETERS.containsAll(params.keySet()) || params.values().stream().anyMatch(values -> values.size() != 1)) {
             throw new IllegalArgumentException("검색 조건을 확인해 주세요.");

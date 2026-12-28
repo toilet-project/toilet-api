@@ -2,6 +2,7 @@ package com.example.toiletapi.growth;
 
 import com.example.toiletapi.policy.service.PolicyConsentService;
 import java.time.Clock;
+import java.time.Instant;
 import java.util.List;
 import java.util.UUID;
 import org.junit.jupiter.api.BeforeEach;
@@ -145,6 +146,77 @@ class PublicGrowthRankingTest {
             assertEquals("사용자", PublicGrowthRankingRepository.nickname(name));
         }
         assertEquals("사용자", PublicGrowthRankingRepository.nickname(null));
+    }
+
+    @Test void cachedCandidatesExpireAcrossRangesWithoutSharingIdentityOrNames() {
+        for (int id = 1; id <= 102; id++) user(id, "ACTIVE", "회원 " + id, 200 - id);
+        var time = mock(Clock.class);
+        var start = Instant.parse("2026-12-28T00:00:00Z");
+        when(time.instant()).thenReturn(start);
+        var repository = new PublicGrowthRankingRepository(jdbc, time);
+        var first = repository.read(1L, PublicGrowthRankingRepository.Range.TOP);
+        assertTrue(first.items().getFirst().isMe());
+        assertNull(first.me());
+        jdbc.update("UPDATE app_user SET display_name = '새 이름' WHERE user_id = 1");
+        jdbc.update("UPDATE growth_account SET total_xp = 900 WHERE user_id = 102");
+        when(time.instant()).thenReturn(start.plusSeconds(59));
+        var anonymous = repository.read(null, PublicGrowthRankingRepository.Range.TOP);
+        assertEquals("새 이름", anonymous.items().getFirst().nickname());
+        assertTrue(anonymous.items().stream().noneMatch(PublicGrowthRankingRepository.Item::isMe));
+        assertNull(anonymous.me());
+        var other = repository.read(null, PublicGrowthRankingRepository.Range.MIDDLE);
+        assertEquals("회원 11", other.items().getFirst().nickname());
+        assertNull(other.me());
+        when(time.instant()).thenReturn(start.plusSeconds(60));
+        var after = repository.read(1L, PublicGrowthRankingRepository.Range.TOP);
+        assertEquals("회원 102", after.items().getFirst().nickname());
+        assertTrue(after.items().get(1).isMe());
+        assertEquals(2, after.items().get(1).rank());
+        jdbc.update("UPDATE growth_account SET total_xp = 600 WHERE user_id = 101");
+        var moved = repository.read(2L, PublicGrowthRankingRepository.Range.MIDDLE);
+        assertEquals(4, moved.me().rank());
+        assertEquals("회원 2", moved.me().nickname());
+        assertEquals("회원 9", moved.items().getFirst().nickname());
+    }
+
+    @Test void liveConsentAndStatusChecksRefillEveryRangeAndCannotLeakFromAnEarlierRequest() {
+        for (int id = 1; id <= 105; id++) user(id, "ACTIVE", "회원 " + id, 110 - id);
+        var viewer = new GrowthService.Actor(1, 7);
+        assertTrue(growth.ranking(viewer).items().getFirst().isMe());
+        jdbc.update("UPDATE user_policy_consent SET withdrawn_at = CURRENT_TIMESTAMP WHERE user_id=1 AND policy_document_id=1");
+        jdbc.update("UPDATE app_user SET status='SUSPENDED' WHERE user_id=2");
+        jdbc.update("UPDATE app_user SET ranking_enabled=FALSE WHERE user_id=3");
+        jdbc.update("UPDATE user_policy_consent SET withdrawn_at = CURRENT_TIMESTAMP WHERE user_id=4 AND policy_document_id=2");
+        jdbc.update("UPDATE app_user SET status='WITHDRAWN' WHERE user_id=5");
+        var hidden = growth.ranking(viewer);
+        assertEquals("회원 6", hidden.items().getFirst().nickname());
+        assertEquals(1, hidden.items().getFirst().rank());
+        assertNull(hidden.me());
+        var lower = growth.ranking(new GrowthService.Actor(105, 7), PublicGrowthRankingRepository.Range.LOWER);
+        assertEquals(100, lower.items().getLast().rank());
+        assertTrue(lower.items().getLast().isMe());
+        jdbc.update("UPDATE policy_document SET active = FALSE WHERE policy_document_id = 1");
+        assertTrue(growth.ranking(null).items().isEmpty());
+        jdbc.update("UPDATE policy_document SET active = TRUE WHERE policy_document_id = 1");
+        assertEquals(10, growth.ranking(null).items().size());
+        jdbc.update("DELETE FROM growth_policy_snapshot");
+        assertTrue(growth.ranking(null).items().isEmpty());
+    }
+
+    @Test void viewerEnteringFromOutsideTheCacheAndMovingPastAnotherViewerIsNotDuplicated() {
+        for (int id = 1; id <= 103; id++) user(id, "ACTIVE", "회원 " + id, 0);
+        var viewer = new GrowthService.Actor(103, 7);
+        assertEquals(103, growth.ranking(viewer).me().rank());
+        jdbc.update("UPDATE app_user SET ranking_enabled = FALSE WHERE user_id = 102");
+        assertEquals(102, growth.ranking(viewer).me().rank());
+        jdbc.update("UPDATE growth_account SET total_xp = 80 WHERE user_id = 103");
+        var promoted = growth.ranking(viewer);
+        assertNull(promoted.me());
+        assertEquals(new PublicGrowthRankingRepository.Item(1, 3, "회원 103", true), promoted.items().getFirst());
+        assertEquals(1, promoted.items().stream().filter(PublicGrowthRankingRepository.Item::isMe).count());
+        var other = growth.ranking(new GrowthService.Actor(100, 7), PublicGrowthRankingRepository.Range.LOWER);
+        assertEquals(101, other.me().rank());
+        assertFalse(other.items().stream().anyMatch(PublicGrowthRankingRepository.Item::isMe));
     }
 
     @Test void staleOrInactiveCredentialsNeverEnablePersonalization() {
