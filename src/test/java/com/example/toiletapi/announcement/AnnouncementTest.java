@@ -359,6 +359,49 @@ class AnnouncementTest {
         }
     }
 
+    @Test void homeGuideUsesTheDecember29KoreanPublicationDateInAllLanguages() {
+        var seed = new ResourceDatabasePopulator(
+                new ClassPathResource("db/migration/V48__home_launch_announcement.sql"),
+                new ClassPathResource("db/migration/V49__retitle_home_launch_announcement.sql"),
+                new ClassPathResource("db/migration/V52__home_launch_guide.sql"),
+                new ClassPathResource("db/migration/V54__localized_home_guide.sql"));
+        var date = new ResourceDatabasePopulator(new ClassPathResource("db/migration/V55__date_home_launch_notice.sql"));
+        var db = jdbc.getDataSource();
+        var admin = decoder.decode("ADMIN");
+        seed.execute(db);
+        jdbc.update("UPDATE announcement SET view_count=23");
+        var original = service.detail(admin, 1);
+        var revision = jdbc.queryForObject("SELECT revision FROM announcement_revision", Long.class);
+        date.execute(db);
+        var changed = service.detail(admin, 1);
+        assertEquals("[업데이트]26.12.29 신규 기능 추가", changed.title());
+        assertEquals(Instant.parse("2026-12-28T15:00:00Z"), changed.publishedAt().toInstant());
+        assertEquals(original.content(), changed.content());
+        assertEquals(23, changed.viewCount());
+        assertEquals(4, changed.version());
+        assertEquals(AnnouncementTranslation.LANGUAGES, changed.translations().keySet());
+        changed.translations().forEach((locale, translation) -> {
+            var prior = original.translations().get(locale);
+            assertEquals(prior.title().replace("28", "29"), translation.title());
+            assertEquals(prior.content(), translation.content());
+        });
+        date.execute(db);
+        assertEquals(changed, service.detail(admin, 1));
+        assertEquals(revision + 1, jdbc.queryForObject("SELECT revision FROM announcement_revision", Long.class));
+
+        for (String edit : List.of("UPDATE announcement SET version=4", "UPDATE announcement SET visible=FALSE",
+                "UPDATE announcement SET title='편집한 제목'", "UPDATE announcement SET content='편집한 내용'",
+                "UPDATE announcement_translation SET title='Edited' WHERE locale='en'",
+                "DELETE FROM announcement_translation WHERE locale='zh-HK'")) {
+            resetNotices();
+            seed.execute(db);
+            jdbc.update(edit);
+            var edited = service.detail(admin, 1);
+            date.execute(db);
+            assertEquals(edited, service.detail(admin, 1));
+        }
+    }
+
     @Test void invalidInputsCannotPublishOrOverwrite() throws Exception {
         for (String body : List.of("", DRAFT.replace("공지", " "), DRAFT.replace("공지", "이름\\n두 줄"),
                 DRAFT.replace("공지", "가".repeat(101)), DRAFT.replace("첫 줄", "가".repeat(5001)),
