@@ -35,21 +35,25 @@ public class AnnouncementService {
         this.firstPage = new AnnouncementCache<>(jdbc);
     }
 
-    public record Summary(long id, String title, OffsetDateTime publishedAt) { }
+    public record Summary(long id, String title, OffsetDateTime publishedAt, long viewCount) { }
     public record Page(List<Summary> items, int page, int size, long totalElements, long totalPages) { }
-    public record Detail(long id, String title, OffsetDateTime publishedAt, String content) { }
+    public record Detail(long id, String title, OffsetDateTime publishedAt, long viewCount, String content,
+                         AnnouncementImage image) { }
     public record AdminSummary(long id, String title, boolean visible, OffsetDateTime publishedAt,
-                               OffsetDateTime updatedAt, long version) { }
+                               OffsetDateTime updatedAt, long version, long viewCount) { }
     public record AdminDetail(long id, String title, boolean visible, OffsetDateTime publishedAt,
-                              OffsetDateTime updatedAt, long version, String content) { }
+                              OffsetDateTime updatedAt, long version, long viewCount, String content,
+                              AnnouncementImage image) { }
     public record AdminPage(List<AdminSummary> items, int page, int size, long totalElements, long totalPages) { }
 
-    private static final String SUMMARY = "SELECT announcement_id, title, published_at FROM announcement ";
+    private static final String SUMMARY = "SELECT announcement_id, title, published_at, view_count FROM announcement ";
     private static final String PUBLIC = "WHERE visible = TRUE AND published_at <= ?";
     private static final String NEWEST = " ORDER BY published_at DESC, announcement_id DESC";
+    private static final String MOST_VIEWED = " ORDER BY view_count DESC, published_at DESC, announcement_id DESC";
 
     private static Summary summary(ResultSet rs, int row) throws SQLException {
-        return new Summary(rs.getLong("announcement_id"), rs.getString("title"), time(rs, "published_at"));
+        return new Summary(rs.getLong("announcement_id"), rs.getString("title"), time(rs, "published_at"),
+                rs.getLong("view_count"));
     }
 
     @Transactional(readOnly = true)
@@ -94,14 +98,25 @@ public class AnnouncementService {
         if (offset >= total) return new Page(List.of(), query.page(), query.size(), total, pages);
         args.add(query.size());
         args.add(offset);
-        var items = jdbc.query(SUMMARY + where + NEWEST + " LIMIT ? OFFSET ?", AnnouncementService::summary, args.toArray());
+        String order = query.byViews() ? MOST_VIEWED : NEWEST;
+        var items = jdbc.query(SUMMARY + where + order + " LIMIT ? OFFSET ?", AnnouncementService::summary, args.toArray());
         return new Page(List.copyOf(items), query.page(), query.size(), total, pages);
     }
 
     public Detail published(long id) {
-        return jdbc.query("SELECT title, published_at, content FROM announcement " + PUBLIC + " AND announcement_id = ?",
-                (rs, n) -> new Detail(id, rs.getString("title"), time(rs, "published_at"), rs.getString("content")),
+        return jdbc.query("SELECT title, published_at, view_count, content, image_bytes, image_alt FROM announcement "
+                        + PUBLIC + " AND announcement_id = ?",
+                (rs, n) -> new Detail(id, rs.getString("title"), time(rs, "published_at"), rs.getLong("view_count"),
+                        rs.getString("content"), image(rs)),
                 KoreanTime.now(), id).stream().findFirst().orElseThrow(AnnouncementService::notFound);
+    }
+
+    // Reads and editorial changes are independent. Only newest-first summaries can retain
+    // a count until cache expiry. The detail and the views sort always read live counts.
+    public void recordView(long id) {
+        int changed = jdbc.update("UPDATE announcement SET view_count = view_count + 1 " + PUBLIC
+                + " AND announcement_id = ?", KoreanTime.now(), id);
+        if (changed != 1) throw notFound();
     }
 
     @Transactional(readOnly = true)
@@ -110,11 +125,11 @@ public class AnnouncementService {
         if (page < 0 || size < 1 || size > 50) throw new IllegalArgumentException("페이지와 조회 개수를 확인해 주세요.");
         long count = jdbc.queryForObject("SELECT COUNT(*) FROM announcement", Long.class);
         var items = jdbc.query("""
-                SELECT announcement_id, title, visible, published_at, updated_at, version FROM announcement
+                SELECT announcement_id, title, visible, published_at, updated_at, version, view_count FROM announcement
                 ORDER BY updated_at DESC, announcement_id DESC LIMIT ? OFFSET ?
                 """, (rs, n) -> new AdminSummary(rs.getLong("announcement_id"), rs.getString("title"),
                         rs.getBoolean("visible"), time(rs, "published_at"), time(rs, "updated_at"),
-                        rs.getLong("version")), size, (long) page * size);
+                        rs.getLong("version"), rs.getLong("view_count")), size, (long) page * size);
         return new AdminPage(items, page, size, count, Math.ceilDiv(count, size));
     }
 
@@ -131,14 +146,16 @@ public class AnnouncementService {
         var keys = new GeneratedKeyHolder();
         jdbc.update(connection -> {
             var statement = connection.prepareStatement("""
-                    INSERT INTO announcement (title, content, visible, published_at, updated_at)
-                    VALUES (?, ?, ?, ?, ?)
+                    INSERT INTO announcement (title, content, visible, published_at, updated_at, image_bytes, image_alt)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
                     """, Statement.RETURN_GENERATED_KEYS);
             statement.setString(1, input.title());
             statement.setString(2, input.content());
             statement.setBoolean(3, input.visible());
             statement.setObject(4, input.visible() ? now : null);
             statement.setObject(5, now);
+            statement.setBytes(6, input.image() == null ? null : input.image().bytes());
+            statement.setString(7, input.image() == null ? null : input.image().alt());
             return statement;
         }, keys);
         long id = Objects.requireNonNull(keys.getKey()).longValue();
@@ -161,6 +178,11 @@ public class AnnouncementService {
             find(id);
             throw new ResponseStatusException(HttpStatus.CONFLICT, "다른 관리자가 수정한 공지입니다. 새로 확인해 주세요.");
         }
+        if (input.imageSpecified()) {
+            var image = input.image();
+            jdbc.update("UPDATE announcement SET image_bytes = ?, image_alt = ? WHERE announcement_id = ?",
+                    image == null ? null : image.bytes(), image == null ? null : image.alt(), id);
+        }
         var saved = find(id);
         advanceRevision();
         audit.record(actor, AuditAction.ANNOUNCEMENT_UPDATED, "ANNOUNCEMENT", id,
@@ -177,10 +199,16 @@ public class AnnouncementService {
 
     private AdminDetail find(long id) {
         return jdbc.query("""
-                SELECT title, visible, published_at, updated_at, version, content FROM announcement WHERE announcement_id = ?
+                SELECT title, visible, published_at, updated_at, version, view_count, content, image_bytes, image_alt
+                FROM announcement WHERE announcement_id = ?
                 """, (rs, n) -> new AdminDetail(id, rs.getString("title"), rs.getBoolean("visible"),
-                        time(rs, "published_at"), time(rs, "updated_at"), rs.getLong("version"), rs.getString("content")),
+                        time(rs, "published_at"), time(rs, "updated_at"), rs.getLong("version"), rs.getLong("view_count"),
+                        rs.getString("content"), image(rs)),
                 id).stream().findFirst().orElseThrow(AnnouncementService::notFound);
+    }
+
+    private static AnnouncementImage image(ResultSet rs) throws SQLException {
+        return AnnouncementImage.fromStorage(rs.getBytes("image_bytes"), rs.getString("image_alt"));
     }
 
     private static OffsetDateTime time(ResultSet rs, String column) throws SQLException {

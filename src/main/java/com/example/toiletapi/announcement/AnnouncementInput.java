@@ -9,14 +9,20 @@ import java.util.regex.Pattern;
 import org.springframework.http.HttpStatus;
 import org.springframework.web.server.ResponseStatusException;
 
-/** Only plain text and explicit boolean/whole-number JSON values may change a public notice. */
-public record AnnouncementInput(String title, String content, boolean visible, Long version) {
-    private static final int MAX_BYTES = 32 * 1024;
+/** Omitted image keeps the existing attachment. Explicit null removes it. */
+public record AnnouncementInput(String title, String content, boolean visible, Long version,
+                                boolean imageSpecified, AnnouncementImage.Upload image) {
+    private static final int MAX_TEXT_BYTES = 32 * 1024;
+    private static final int MAX_BYTES = MAX_TEXT_BYTES + AnnouncementImage.MAX_SRC_LENGTH;
     private static final ObjectMapper JSON = new ObjectMapper()
             .enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
             .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
     private static final Pattern INVALID_TITLE = Pattern.compile("[\\p{Cc}\\p{Cs}\\p{Zl}\\p{Zp}]");
     private static final Pattern INVALID_CONTENT = Pattern.compile("[\\p{Cc}\\p{Cs}&&[^\\n\\t]]");
+
+    public AnnouncementInput(String title, String content, boolean visible, Long version) {
+        this(title, content, visible, version, false, null);
+    }
 
     public AnnouncementInput {
         title = title.strip();
@@ -35,14 +41,21 @@ public record AnnouncementInput(String title, String content, boolean visible, L
         try {
             var node = JSON.readTree(bytes);
             var version = node.path("version");
-            if (!node.isObject() || node.size() != (editing ? 4 : 3) || !node.path("title").isTextual()
+            var image = node.path("image");
+            boolean specified = !image.isMissingNode();
+            if (bytes.length - image.path("src").asText("").length() > MAX_TEXT_BYTES) {
+                throw new ResponseStatusException(HttpStatus.PAYLOAD_TOO_LARGE);
+            }
+            if (!node.isObject() || node.size() != (editing ? 4 : 3) + (specified ? 1 : 0) || !node.path("title").isTextual()
                     || !node.path("content").isTextual() || !node.path("visible").isBoolean()
                     || (editing && (!version.isIntegralNumber() || !version.canConvertToLong() || version.longValue() < 0))) {
                 throw invalid();
             }
             return new AnnouncementInput(node.get("title").textValue(), node.get("content").textValue(),
-                    node.get("visible").booleanValue(), editing ? version.longValue() : null);
+                    node.get("visible").booleanValue(), editing ? version.longValue() : null,
+                    specified, specified && !image.isNull() ? AnnouncementImage.read(image) : null);
         } catch (IOException malformed) {
+            if (bytes.length > MAX_TEXT_BYTES) throw new ResponseStatusException(HttpStatus.PAYLOAD_TOO_LARGE);
             throw invalid();
         }
     }
