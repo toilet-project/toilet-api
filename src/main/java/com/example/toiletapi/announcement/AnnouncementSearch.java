@@ -1,0 +1,68 @@
+package com.example.toiletapi.announcement;
+
+import java.time.LocalDate;
+import java.time.format.DateTimeParseException;
+import java.util.Set;
+import java.util.regex.Pattern;
+import org.springframework.util.MultiValueMap;
+
+record AnnouncementSearch(int page, int size, String keyword, LocalDate from, LocalDate to) {
+    private static final Set<String> PARAMETERS = Set.of("page", "size", "q", "from", "to");
+    private static final Pattern INVALID_TEXT = Pattern.compile("[\\p{Cc}\\p{Cs}]");
+
+    static AnnouncementSearch parse(MultiValueMap<String, String> params) {
+        if (!PARAMETERS.containsAll(params.keySet()) || params.values().stream().anyMatch(values -> values.size() != 1)) {
+            throw new IllegalArgumentException("검색 조건을 확인해 주세요.");
+        }
+        int page = number(params.getFirst("page"), 0);
+        int size = number(params.getFirst("size"), 8);
+        if (size < 1 || size > 20) throw new IllegalArgumentException("조회 개수는 1~20이어야 합니다.");
+        String keyword = trim(params.getFirst("q"));
+        if (keyword.length() > 100 || INVALID_TEXT.matcher(keyword).find()) {
+            throw new IllegalArgumentException("검색어는 100자 이내로 입력해 주세요.");
+        }
+        LocalDate from = date(params.getFirst("from"));
+        LocalDate to = date(params.getFirst("to"));
+        if (from != null && to != null && from.isAfter(to)) {
+            throw new IllegalArgumentException("시작일은 종료일보다 늦을 수 없습니다.");
+        }
+        return new AnnouncementSearch(page, size, keyword, from, to);
+    }
+
+    // Match the browser's trim() for Unicode whitespace, including non-breaking spaces.
+    private static String trim(String text) {
+        if (text == null) return "";
+        int start = 0, end = text.length();
+        while (start < end && padding(text.charAt(start))) start++;
+        while (end > start && padding(text.charAt(end - 1))) end--;
+        return text.substring(start, end);
+    }
+
+    private static boolean padding(char ch) {
+        return Character.isSpaceChar(ch) || (ch >= '\t' && ch <= '\r') || ch == '\uFEFF';
+    }
+
+    private static int number(String value, int fallback) {
+        if (value == null) return fallback;
+        if (value.matches("[0-9]+")) {
+            try {
+                return Integer.parseInt(value);
+            } catch (NumberFormatException overflow) {
+                // Reject out-of-range offsets with the same error as malformed numbers.
+            }
+        }
+        throw new IllegalArgumentException("페이지와 조회 개수는 0 이상의 정수로 입력해 주세요.");
+    }
+
+    private static LocalDate date(String value) {
+        if (value == null) return null;
+        if (value.matches("[1-9][0-9]{3}-[0-9]{2}-[0-9]{2}")) {
+            try {
+                return LocalDate.parse(value);
+            } catch (DateTimeParseException invalid) {
+                // Nonexistent calendar dates are invalid too.
+            }
+        }
+        throw new IllegalArgumentException("유효한 날짜를 YYYY-MM-DD 형식으로 입력해 주세요.");
+    }
+}
