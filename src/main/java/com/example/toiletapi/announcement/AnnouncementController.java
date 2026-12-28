@@ -26,7 +26,8 @@ public class AnnouncementController {
 
     @GetMapping
     public ResponseEntity<List<AnnouncementService.Summary>> recent(@RequestParam MultiValueMap<String, String> params) {
-        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(service.recent(AnnouncementSearch.recentSize(params)));
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(
+                service.recent(AnnouncementSearch.recentSize(params), AnnouncementSearch.language(params)));
     }
 
     @GetMapping("/search")
@@ -35,8 +36,13 @@ public class AnnouncementController {
     }
 
     @GetMapping("/{id}")
-    public ResponseEntity<AnnouncementService.Detail> detail(@PathVariable long id) {
-        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(service.published(id));
+    public ResponseEntity<AnnouncementService.Detail> detail(@PathVariable long id,
+            @RequestParam MultiValueMap<String, String> params) {
+        if (params.keySet().stream().anyMatch(name -> !"locale".equals(name))) {
+            throw new IllegalArgumentException("공지 언어만 지정해 주세요.");
+        }
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(
+                service.published(id, AnnouncementSearch.language(params)));
     }
 
     @PostMapping(value = "/{id}/views", consumes = MediaType.APPLICATION_JSON_VALUE)

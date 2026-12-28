@@ -7,23 +7,24 @@ import java.util.function.Function;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
-/** Only public, unfiltered results. Each cache has at most one entry per permitted page size. */
+/** Only public, unfiltered results. At most one entry per supported language and page size. */
 final class AnnouncementCache<T> {
     private final JdbcTemplate jdbc;
-    private final ConcurrentHashMap<Integer, Entry<T>> entries = new ConcurrentHashMap<>();
+    private record Key(int size, String locale) { }
+    private final ConcurrentHashMap<Key, Entry<T>> entries = new ConcurrentHashMap<>();
 
     AnnouncementCache(JdbcTemplate jdbc) {
         this.jdbc = jdbc;
     }
 
-    T get(int size, Function<LocalDateTime, T> load) {
+    T get(int size, String locale, Function<LocalDateTime, T> load) {
         if (size < 1 || size > 20) throw new IllegalArgumentException("조회 개수는 1~20이어야 합니다.");
         // A caller inside an admin transaction may see its own uncommitted write.
         if (!TransactionSynchronizationManager.isCurrentTransactionReadOnly()) return load.apply(KoreanTime.now());
         long revision = jdbc.queryForObject(
                 "SELECT revision FROM announcement_revision WHERE singleton_id = 1", Long.class);
         var now = KoreanTime.now();
-        return entries.compute(size, (key, previous) -> {
+        return entries.compute(new Key(size, AnnouncementTranslation.locale(locale)), (key, previous) -> {
             if (previous != null && previous.revision() == revision
                     && !now.isBefore(previous.loadedAt()) && now.isBefore(previous.expiresAt())) {
                 return previous;

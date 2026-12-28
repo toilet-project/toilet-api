@@ -6,7 +6,6 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.util.Base64;
-import java.util.regex.Pattern;
 import javax.imageio.ImageIO;
 import javax.imageio.stream.MemoryCacheImageInputStream;
 import javax.imageio.stream.MemoryCacheImageOutputStream;
@@ -19,7 +18,6 @@ public record AnnouncementImage(String src, String alt) {
     private static final int MAX_BYTES = 512 * 1024;
     private static final int MAX_SIDE = 2400;
     static final int MAX_SRC_LENGTH = JPEG.length() + 4 * Math.ceilDiv(MAX_BYTES, 3);
-    private static final Pattern INVALID_ALT = Pattern.compile("[\\p{Cc}\\p{Cs}\\p{Zl}\\p{Zp}]");
 
     record Upload(byte[] bytes, String alt) { }
 
@@ -33,10 +31,7 @@ public record AnnouncementImage(String src, String alt) {
         if (!image.isObject() || image.size() != 2 || !image.path("src").isTextual() || !image.path("alt").isTextual()) {
             throw invalid();
         }
-        String alt = image.get("alt").textValue().strip();
-        if (alt.isBlank() || alt.length() > 100 || INVALID_ALT.matcher(alt).find()) {
-            throw new IllegalArgumentException("이미지 설명을 한 줄로 1~100자까지 입력해 주세요.");
-        }
+        String alt = AnnouncementInput.singleLine(image.get("alt").textValue(), "이미지 설명");
         String src = image.get("src").textValue();
         String prefix = src.startsWith(PNG) ? PNG : src.startsWith(JPEG) ? JPEG : null;
         if (prefix == null) throw invalid();
