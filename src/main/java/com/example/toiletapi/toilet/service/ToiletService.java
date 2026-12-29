@@ -11,6 +11,7 @@ import com.example.toiletapi.toilet.dto.ToiletTranslationResponse;
 import com.example.toiletapi.global.exception.ToiletNotFoundException;
 import com.example.toiletapi.quality.repository.ToiletDisplayGroupRepository;
 import com.example.toiletapi.toilet.openinghours.OpeningHoursService;
+import com.example.toiletapi.toilet.model.Toilet;
 import com.example.toiletapi.toilet.repository.ToiletFilterPointProjection;
 import com.example.toiletapi.toilet.repository.ToiletMarkerProjection;
 import com.example.toiletapi.toilet.repository.ToiletRepository;
@@ -240,13 +241,26 @@ public class ToiletService {
      * @return 화장실 상세 정보
      */
     public ToiletDetailResponse getToiletDetail(Long toiletId) {
-        return toiletRepository.findById(toiletId)
-                .filter(com.example.toiletapi.toilet.model.Toilet::isPubliclyVisible)
-                .map(toilet -> ToiletDetailResponse.from(toilet,
-                        toiletRepository.findCurrentRegion(toiletId).map(ToiletRegionResponse::from).orElse(null),
-                        openingHoursService.find(toiletId).map(OpeningHoursResponse::from).orElse(null),
-                        responseTranslations(translationService.currentTranslations(List.of(toiletId)).get(toiletId))))
+        var toilet = toiletRepository.findById(toiletId)
+                .filter(Toilet::isPubliclyVisible)
                 .orElseThrow(() -> new ToiletNotFoundException(toiletId));
+        return detail(toilet, toiletId, responseTranslations(
+                translationService.currentTranslations(List.of(toiletId)).get(toiletId)));
+    }
+
+    public List<ToiletDetailResponse> privateToilets(long userId, long authVersion) {
+        var toilets = toiletRepository.findPrivateForOwner(userId, authVersion);
+        if (toilets.isEmpty()) return List.of();
+        var translations = translationService.currentTranslations(toilets.stream().map(Toilet::getId).toList());
+        return toilets.stream().map(toilet -> detail(toilet, toilet.getId(),
+                responseTranslations(translations.get(toilet.getId())))).toList();
+    }
+
+    private ToiletDetailResponse detail(Toilet toilet, long toiletId, Map<String, ToiletTranslationResponse> translations) {
+        return ToiletDetailResponse.from(toilet,
+                toiletRepository.findCurrentRegion(toiletId).map(ToiletRegionResponse::from).orElse(null),
+                openingHoursService.find(toiletId).map(OpeningHoursResponse::from).orElse(null),
+                translations);
     }
 
     private Map<String, ToiletTranslationResponse> responseTranslations(

@@ -68,6 +68,38 @@ class QuickToiletReportServiceTest {
         assertThatThrownBy(() -> service.submitQuick(null, guest, key, observation("TEMPORARILY_CLOSED"))).isInstanceOf(IllegalArgumentException.class);
         verify(reports, times(1)).save(any());
     }
+    @Test void privateSnapshotIsRedactedForHistoryDetailAndReplayWithoutChangingReceiptOrCounts() {
+        service.submitQuick(null, guest, key, observation("FACILITY_MISSING"));
+        var saved = ArgumentCaptor.forClass(ToiletReport.class);
+        verify(reports).save(saved.capture());
+        ToiletReport receipt = saved.getValue();
+        ReflectionTestUtils.setField(receipt, "id", 11L);
+        receipt.approve(3L, "기존 위치 정보");
+        ReflectionTestUtils.setField(facility, "visibilityStatus", "HIDDEN_PRIVATE");
+        when(toilets.findAllById(any())).thenReturn(List.of(facility));
+        when(reports.findBySubmissionKey(receipt.getSubmissionKey())).thenReturn(Optional.of(receipt));
+        when(reports.findByReporterUserIdOrderByCreatedAtDesc(4L)).thenReturn(List.of(receipt));
+        when(reports.findByIdAndReporterUserId(11L, 4L)).thenReturn(Optional.of(receipt));
+        when(reports.countOwnerHistory(4L, null, null)).thenReturn(List.of(new ReportStatusCount(ReportStatus.APPROVED, 1L)));
+        when(reports.findOwnerHistory(eq(4L), isNull(), isNull(), isNull(), any())).thenReturn(List.of(receipt));
+        var redacted = service.mineDetail(4L, 11L);
+        assertThat(redacted.id()).isEqualTo(11L);
+        assertThat(redacted.status()).isEqualTo("APPROVED");
+        assertThat(redacted.toiletName()).isEqualTo("비공개 시설");
+        assertThat(redacted.toiletId()).isNull();
+        assertThat(redacted.latitude()).isNull();
+        assertThat(redacted.longitude()).isNull();
+        assertThat(redacted.roadAddress()).isNull();
+        assertThat(redacted.reviewNote()).isNull();
+        assertThat(service.mine(4L)).containsExactly(redacted);
+        var page = service.minePage(4L, null, null, null, 0, 10);
+        assertThat(page.totalElements()).isEqualTo(1);
+        assertThat(page.items()).containsExactly(redacted);
+        assertThat(service.submitQuick(null, guest, key, observation("FACILITY_MISSING"))).isEqualTo(redacted);
+        assertThat(receipt.getProposedRoadAddress()).isEqualTo("현재 주소");
+        assertThat(receipt.getReviewNote()).isEqualTo("기존 위치 정보");
+    }
+
     @Test void guestIsNotDisplayedAsAWithdrawnMember() {
         var report = ToiletReport.quick(null, null, "NEW_FACILITY", "새 시설", lat, lng, "", null, "", "a", "b", "c");
         when(reports.findById(1L)).thenReturn(Optional.of(report));

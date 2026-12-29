@@ -15,6 +15,19 @@ import org.springframework.data.jpa.repository.Lock;
  */
 public interface ToiletRepository extends JpaRepository<Toilet, Long> {
 
+    // Match the version in the same read as the owner. A restore followed by another
+    // hide must not revive an old grant, even for the same user or an administrator.
+    @Query(value = """
+            SELECT t.*
+              FROM toilet_private_access a
+              JOIN app_user u ON u.user_id = a.user_id
+              JOIN toilet t ON t.toilet_id = a.toilet_id AND t.visibility_version = a.visibility_version
+             WHERE a.user_id = :userId AND u.status = 'ACTIVE' AND u.auth_version = :authVersion
+               AND t.visibility_status = 'HIDDEN_PRIVATE'
+             ORDER BY t.toilet_id
+            """, nativeQuery = true)
+    List<Toilet> findPrivateForOwner(@Param("userId") long userId, @Param("authVersion") long authVersion);
+
     // The view excludes unverified results and results whose source coordinates/addresses have changed.
     @Query(value = """
             SELECT sido_name AS sidoName, sido_code AS sidoCode,

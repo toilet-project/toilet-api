@@ -446,6 +446,26 @@ class ToiletServiceTest {
     }
 
     @Test
+    void privateDetailsUseOnlyCurrentOwnersRowsWithoutRelaxingPublicVisibility() {
+        Toilet toilet = mock(Toilet.class);
+        when(toilet.getId()).thenReturn(101L);
+        when(toilet.getName()).thenReturn("개인 시설");
+        when(toiletRepository.findPrivateForOwner(7L, 3L)).thenReturn(List.of(toilet));
+        when(toiletRepository.findPrivateForOwner(8L, 3L)).thenReturn(List.of());
+        when(toiletRepository.findById(101L)).thenReturn(Optional.of(toilet));
+        when(translationService.currentTranslations(List.of(101L))).thenReturn(Map.of(
+                101L, Map.of("en", translation(101L, "Private facility"))));
+
+        assertTrue(toiletService.privateToilets(8L, 3L).isEmpty());
+        assertThrows(ToiletNotFoundException.class, () -> toiletService.getToiletDetail(101L));
+        var owned = toiletService.privateToilets(7L, 3L);
+        assertEquals(List.of(101L), owned.stream().map(ToiletDetailResponse::id).toList());
+        assertEquals("개인 시설", owned.getFirst().name());
+        assertEquals("Private facility", owned.getFirst().translations().get("en").name());
+        verify(openingHoursService).find(101L);
+    }
+
+    @Test
     void shouldNotExposeHiddenToiletDetail() {
         Toilet toilet = mock(Toilet.class);
         when(toilet.isPubliclyVisible()).thenReturn(false);
