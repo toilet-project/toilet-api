@@ -54,7 +54,7 @@ public class ToiletReportService {
         Optional<ToiletReport> existing = reportRepository.findBySubmissionKey(key);
         if (existing.isPresent()) {
             if (!fingerprint.equals(existing.get().getSubmissionFingerprint())) throw new IllegalArgumentException("접수 요청이 변경되었습니다. 새 제보를 시작해 주세요.");
-            return response(existing.get(), existing.get().getProposedName());
+            return reporterResponses(List.of(existing.get())).getFirst();
         }
         Toilet toilet = isNew ? null : toiletRepository.findById(request.toiletId())
                 .filter(Toilet::isPubliclyVisible).orElseThrow(() -> new IllegalArgumentException("대상 화장실을 찾을 수 없습니다."));
@@ -80,7 +80,9 @@ public class ToiletReportService {
         return result;
     }
     public ToiletReportResponse submit(Long userId, CreateToiletReportRequest request) {
-        validateRequest(request); Toilet toilet = toiletRepository.findById(request.toiletId()).orElseThrow(() -> new IllegalArgumentException("대상 화장실을 찾을 수 없습니다."));
+        validateRequest(request);
+        Toilet toilet = toiletRepository.findById(request.toiletId()).filter(Toilet::isPubliclyVisible)
+                .orElseThrow(() -> new IllegalArgumentException("대상 화장실을 찾을 수 없습니다."));
         userRepository.findById(userId).orElseThrow(() -> new IllegalArgumentException("사용자 정보를 찾을 수 없습니다."));
         String activeKey = hash(request.toiletId() + ":" + userId + ":" + request.reportType());
         if (reportRepository.existsByActiveRequestKey(activeKey)) throw new IllegalArgumentException("이미 처리 대기 중인 같은 유형의 제보가 있습니다.");
@@ -94,7 +96,7 @@ public class ToiletReportService {
         }
         return response(reportRepository.save(report), toilet.getName());
     }
-    @Transactional(readOnly = true) public List<ToiletReportResponse> mine(Long userId) { return responses(reportRepository.findByReporterUserIdOrderByCreatedAtDesc(userId)); }
+    @Transactional(readOnly = true) public List<ToiletReportResponse> mine(Long userId) { return reporterResponses(reportRepository.findByReporterUserIdOrderByCreatedAtDesc(userId)); }
     @Transactional(readOnly = true)
     public MyToiletReportPageResponse minePage(Long userId, ReportStatus status, LocalDate from, LocalDate to, int page, int size) {
         if (userId == null || userId <= 0) throw new IllegalArgumentException("유효하지 않은 사용자입니다.");
@@ -112,7 +114,7 @@ public class ToiletReportService {
         long total = status == null ? all : counts.get(status.name());
         Pageable pageable = PageRequest.of(page, size, Sort.by(Sort.Direction.DESC, "createdAt", "id"));
         List<ToiletReport> reports = reportRepository.findOwnerHistory(userId, status, fromAt, toAt, pageable);
-        return new MyToiletReportPageResponse(responses(reports), page, size, total,
+        return new MyToiletReportPageResponse(reporterResponses(reports), page, size, total,
                 pageable.getOffset() + reports.size() < total, Map.copyOf(counts));
     }
     @Transactional(readOnly = true)
@@ -121,7 +123,7 @@ public class ToiletReportService {
         ToiletReport report = reportRepository.findByIdAndReporterUserId(reportId, userId)
                 .orElseThrow(() -> new org.springframework.web.server.ResponseStatusException(
                         org.springframework.http.HttpStatus.NOT_FOUND, "제보를 찾을 수 없습니다."));
-        return responses(List.of(report)).getFirst();
+        return reporterResponses(List.of(report)).getFirst();
     }
     @Transactional(readOnly = true) public List<ToiletReportResponse> pending() { return responses(reportRepository.findByStatusOrderByCreatedAtAsc(ReportStatus.PENDING)); }
     @Transactional(readOnly = true) public ToiletReportDashboardResponse pendingDashboard() {
@@ -239,6 +241,21 @@ public class ToiletReportService {
     private BigDecimal confirmedLatitude(ReviewToiletReportRequest request, ToiletReport report) { return request != null && request.confirmedLatitude() != null ? request.confirmedLatitude() : report.getProposedLatitude(); }
     private BigDecimal confirmedLongitude(ReviewToiletReportRequest request, ToiletReport report) { return request != null && request.confirmedLongitude() != null ? request.confirmedLongitude() : report.getProposedLongitude(); }
     private boolean hasCoordinateOverride(ReviewToiletReportRequest request) { return request != null && (request.confirmedLatitude() != null || request.confirmedLongitude() != null); }
+    private List<ToiletReportResponse> reporterResponses(List<ToiletReport> reports) {
+        // A report snapshot can contain coordinates and the old name even after the facility is hidden.
+        var ids = reports.stream().map(ToiletReport::getToiletId).filter(Objects::nonNull).distinct().toList();
+        if (ids.isEmpty()) return reports.stream().map(report -> response(report, null)).toList();
+        var facilities = toiletRepository.findAllById(ids).stream()
+                .collect(java.util.stream.Collectors.toMap(Toilet::getId, toilet -> toilet));
+        return reports.stream().map(report -> {
+            if (report.getToiletId() == null) return response(report, null);
+            var facility = facilities.get(report.getToiletId());
+            if (facility == null || "HIDDEN_PRIVATE".equals(facility.getVisibilityStatus()))
+                return ToiletReportResponse.privateFacility(report);
+            return response(report, facility.getName());
+        }).toList();
+    }
+
     private List<ToiletReportResponse> responses(List<ToiletReport> reports) {
         Map<Long, String> toiletNames = toiletNames(reports);
         return reports.stream().map(report -> response(report, toiletNames.get(report.getToiletId()))).toList();

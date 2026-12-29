@@ -62,6 +62,7 @@ class ToiletReportServiceTest {
     @Test
     void shouldStoreCoordinateReportWithRoadAddress() {
         Toilet toilet = mock(Toilet.class); when(toilet.getName()).thenReturn("시청 공중화장실");
+        when(toilet.isPubliclyVisible()).thenReturn(true);
         when(toiletRepository.findById(10L)).thenReturn(Optional.of(toilet));
         when(userRepository.findById(3L)).thenReturn(Optional.of(mock(AppUser.class)));
         when(reportRepository.existsByActiveRequestKey(any())).thenReturn(false);
@@ -81,7 +82,7 @@ class ToiletReportServiceTest {
 
     @Test
     void shouldStoreOpenTimeReportSeparatelyFromCoordinates() {
-        when(toiletRepository.findById(10L)).thenReturn(Optional.of(mock(Toilet.class)));
+        when(toiletRepository.findById(10L)).thenReturn(Optional.of(publicToilet()));
         when(userRepository.findById(3L)).thenReturn(Optional.of(mock(AppUser.class)));
         when(reportRepository.existsByActiveRequestKey(any())).thenReturn(false);
         when(reportRepository.save(any(ToiletReport.class))).thenAnswer(invocation -> invocation.getArgument(0));
@@ -196,7 +197,7 @@ class ToiletReportServiceTest {
 
     @Test
     void shouldStoreJibunOnlyWithoutTrustingClientRoadAddress() {
-        when(toiletRepository.findById(10L)).thenReturn(Optional.of(mock(Toilet.class)));
+        when(toiletRepository.findById(10L)).thenReturn(Optional.of(publicToilet()));
         when(userRepository.findById(3L)).thenReturn(Optional.of(mock(AppUser.class)));
         when(reportRepository.save(any())).thenAnswer(invocation -> invocation.getArgument(0));
         when(addressResolver.resolve(any(), any())).thenReturn(new CoordinateAddress(BigDecimal.ONE, BigDecimal.TEN, null, "지번만 반환"));
@@ -238,11 +239,22 @@ class ToiletReportServiceTest {
 
     @Test
     void shouldNotSaveSubmissionWhenAddressLookupFails() {
-        when(toiletRepository.findById(10L)).thenReturn(Optional.of(mock(Toilet.class)));
+        when(toiletRepository.findById(10L)).thenReturn(Optional.of(publicToilet()));
         when(userRepository.findById(3L)).thenReturn(Optional.of(mock(AppUser.class)));
         when(addressResolver.resolve(any(), any())).thenThrow(new AddressLookupException());
         assertThrows(AddressLookupException.class, () -> service.submit(3L, new CreateToiletReportRequest(10L, "COORDINATE_CORRECTION", BigDecimal.ONE, BigDecimal.TEN, null, null, "사유")));
         verify(reportRepository, org.mockito.Mockito.never()).save(any());
         verifyNoInteractions(revisionRepository, auditLogService, notificationService);
+    }
+    private static Toilet publicToilet() {
+        return Toilet.fromApprovedReport("합성 시설", BigDecimal.ONE, BigDecimal.TEN, "예시 주소", null);
+    }
+
+    @Test
+    void legacyReportSubmissionCannotReturnPrivateFacilityName() {
+        when(toiletRepository.findById(10L)).thenReturn(Optional.of(mock(Toilet.class)));
+        assertThrows(IllegalArgumentException.class, () -> service.submit(3L, new CreateToiletReportRequest(
+                10L, "OPEN_TIME_CORRECTION", null, null, null, "09:00 ~ 18:00", "운영 시간 확인")));
+        verifyNoInteractions(reportRepository, userRepository);
     }
 }

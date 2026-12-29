@@ -131,6 +131,7 @@ public class PhotoService {
     private AuthorizedImage reviewKey(long toilet,long review) {
         return jdbc.query("""
                 SELECT p.object_key,p.content_hash FROM toilet_review r JOIN app_user u ON u.user_id=r.author_user_id
+                JOIN toilet t ON t.toilet_id=r.toilet_id AND t.visibility_status='VISIBLE'
                 JOIN profile_photo p ON p.user_id=u.user_id
                 WHERE r.toilet_id=? AND r.review_id=? AND r.author_detached=FALSE AND u.status='ACTIVE'
                 AND p.is_public=TRUE AND p.object_key IS NOT NULL

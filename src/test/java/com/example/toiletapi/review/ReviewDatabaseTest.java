@@ -76,6 +76,24 @@ class ReviewDatabaseTest {
         assertThrows(ReviewFailure.class, () -> disabled.summaries(List.of(1L)));
     }
 
+    @Test void privateFacilityHidesItsNameButPreservesOwnReviewHistoryAndDetachment() {
+        var review = create("내 기록");
+        jdbc.update("UPDATE toilet SET visibility_status='HIDDEN_PRIVATE' WHERE toilet_id=1");
+        var history = call(() -> service.mine(author, null, null, null, 10));
+        assertEquals(1, history.items().size());
+        assertEquals("비공개 시설", history.items().getFirst().toiletName());
+        assertEquals("내 기록", history.items().getFirst().comment());
+        assertEquals(history.items().getFirst(), call(() -> service.mineDetail(author, id(review))));
+        failure("REVIEW_NOT_FOUND", () -> service.mineDetail(other, id(review)));
+        failure("REVIEW_NOT_FOUND", () -> service.publicPage(1, null, 10));
+        failure("REVIEW_NOT_FOUND", () -> service.summary(1));
+        assertTrue(service.summaries(List.of(1L)).isEmpty());
+        assertEquals("비공개 시설", call(() -> service.edit(author, id(review),
+                new Edit(0L, 5, 4, true, 10, "수정 기록"))).toiletName());
+        assertTrue(call(() -> service.detach(author, id(review), new Detach(1L, true))).contentRetained());
+        assertTrue(call(() -> service.mine(author, null, null, null, 10)).items().isEmpty());
+    }
+
     @Test void growthRunsAfterSuccessfulWritesAndAcceptedRetriesNeverDuplicateTheHook() {
         var growth=mock(GrowthService.class);
         service=new ReviewService(new ReviewRepository(jdbc),policies,new ReviewConfiguration.ReviewSettings(true,60,10),clock,key->{},growth);
