@@ -22,10 +22,12 @@ class PhotoServiceTest {
     void setup(DataSource ds) {
         jdbc=new JdbcTemplate(ds);var manager=new DataSourceTransactionManager(ds);tx=new TransactionTemplate(manager);
         jdbc.execute("CREATE TABLE app_user(user_id BIGINT PRIMARY KEY,status VARCHAR(20),auth_version BIGINT NOT NULL DEFAULT 0)");
+        jdbc.execute("CREATE TABLE toilet(toilet_id BIGINT PRIMARY KEY,visibility_status VARCHAR(24))");
         jdbc.execute("CREATE TABLE toilet_review(review_id BIGINT PRIMARY KEY,toilet_id BIGINT,author_user_id BIGINT,author_detached BOOLEAN DEFAULT FALSE)");
         new ResourceDatabasePopulator(new ClassPathResource("db/migration/V13__social_profile_photos.sql")).execute(ds);
         new ResourceDatabasePopulator(new ClassPathResource("db/migration/V14__profile_photo_cdn_purge.sql")).execute(ds);
         jdbc.update("INSERT INTO app_user VALUES(1,'ACTIVE',0),(2,'ACTIVE',0)");
+        jdbc.update("INSERT INTO toilet VALUES(20,'VISIBLE')");
         jdbc.update("INSERT INTO toilet_review(review_id,toilet_id,author_user_id) VALUES(10,20,1)");
         store=new MemoryStore();photos=new PhotoService(new PhotoSettings(true,null,null,null,null,null,null),jdbc,manager,store,
                 org.mockito.Mockito.mock(PhotoMetrics.class),new PhotoCdnPurgeRepository(jdbc));
@@ -44,6 +46,11 @@ class PhotoServiceTest {
         photos.visibility(1,false);assertThrows(ResponseStatusException.class,()->photos.reviewImage(20,10));
         assertArrayEquals(bytes,photos.ownImage(1,version,null).bytes());
         photos.delete(1);assertNull(photos.state(1).imageVersion());
+    }
+    @Test void privateFacilityCannotRevealAReviewersPublicPhotoThroughAnOldReviewLink() throws Exception {
+        upload(1);
+        jdbc.update("UPDATE toilet SET visibility_status='HIDDEN_PRIVATE' WHERE toilet_id=20");
+        assertEquals(404, assertThrows(ResponseStatusException.class, () -> photos.reviewImage(20,10)).getStatusCode().value());
     }
     @Test void revokeDuringStorageReadAndDetachedReview() throws Exception {
         upload(1);

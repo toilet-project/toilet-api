@@ -25,7 +25,8 @@ public class ReviewRepository {
                boolean paper, int waitMinutes, String comment, long version, LocalDateTime createdAt,
                LocalDateTime updatedAt, String toiletName, String authorStatus, String displayName, String photoKey) { }
     private static final String SELECT = """
-            SELECT r.*, t.name AS toilet_name, u.status AS author_status, u.display_name, p.object_key AS photo_key
+            SELECT r.*, CASE WHEN t.visibility_status='HIDDEN_PRIVATE' THEN '비공개 시설' ELSE t.name END AS toilet_name,
+                   u.status AS author_status, u.display_name, p.object_key AS photo_key
               FROM toilet_review r JOIN toilet t ON t.toilet_id=r.toilet_id
               LEFT JOIN app_user u ON u.user_id=r.author_user_id
               LEFT JOIN profile_photo p ON p.user_id=r.author_user_id AND p.is_public=TRUE AND p.object_key IS NOT NULL
