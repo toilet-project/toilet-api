@@ -32,8 +32,14 @@ public final class ToiletTranslationModels {
             String roadAddress,
             String jibunAddress,
             String expectedSourceHash,
-            String source
-    ) {}
+            String source,
+            String addressSource
+    ) {
+        public TranslationInput(long toiletId, String locale, String name, String roadAddress,
+                                String jibunAddress, String expectedSourceHash, String source) {
+            this(toiletId, locale, name, roadAddress, jibunAddress, expectedSourceHash, source, source);
+        }
+    }
 
     public record KoreanAudit(long toilets, long koreanRows, long missingRows, long staleKoreanRows) {}
 }

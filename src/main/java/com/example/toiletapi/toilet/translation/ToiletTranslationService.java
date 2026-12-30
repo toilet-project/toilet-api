@@ -127,8 +127,9 @@ public class ToiletTranslationService {
         String hash = clean(raw.expectedSourceHash(), 64, "원문 해시", true);
         if (!hash.matches("[0-9a-fA-F]{64}")) throw new IllegalArgumentException("원문 해시 형식이 올바르지 않습니다.");
         String source = manual ? "MANUAL" : clean(raw.source(), 40, "번역 출처", true);
+        String addressSource = manual ? "MANUAL" : clean(raw.addressSource(), 40, "주소 번역 출처", true);
         return new TranslationInput(raw.toiletId(), locale, name, road, jibun,
-                hash.toLowerCase(Locale.ROOT), source);
+                hash.toLowerCase(Locale.ROOT), source, addressSource);
     }
 
     private static String clean(String value, int max, String label, boolean required) {

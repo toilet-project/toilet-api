@@ -1,0 +1,190 @@
+package com.example.toiletapi.toilet.translation.refresh;
+
+import static com.example.toiletapi.toilet.translation.ToiletTranslationModels.*;
+import static com.example.toiletapi.toilet.translation.ToiletTranslationRepository.SOURCE_HASH_SQL;
+
+import com.example.toiletapi.toilet.translation.ToiletTranslationRepository;
+import com.example.toiletapi.toilet.translation.ToiletTranslationService;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.UUID;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.transaction.support.TransactionTemplate;
+
+final class FacilityTranslationQueue {
+    record Job(long id, String token, int attempts, String previousHash,
+               boolean nameUnchanged, boolean addressUnchanged) {}
+    record Source(Job job, Text korean, long visibilityVersion) {}
+    enum Outcome { DONE, REVIEW, RETRY, LIMIT, WAITING }
+    static final class Superseded extends RuntimeException {}
+    static final class LimitReached extends RuntimeException {}
+
+    private final JdbcTemplate jdbc;
+    private final TransactionTemplate tx;
+    private final ToiletTranslationRepository repository;
+    private final ToiletTranslationService translations;
+    private final FacilityTranslationSettings settings;
+    private final FacilityTranslationReferences references;
+
+    FacilityTranslationQueue(JdbcTemplate jdbc, TransactionTemplate tx, ToiletTranslationRepository repository,
+                             ToiletTranslationService translations, FacilityTranslationSettings settings) {
+        this.jdbc = jdbc;
+        this.tx = tx;
+        this.repository = repository;
+        this.translations = translations;
+        this.settings = settings;
+        this.references = new FacilityTranslationReferences(jdbc, repository);
+    }
+
+    boolean ready(boolean external) {
+        if (!external) return jdbc.queryForObject("""
+                SELECT EXISTS(SELECT 1 FROM facility_translation_queue
+                               WHERE state='READY' AND due_at<=UTC_TIMESTAMP(6))
+                """, Boolean.class);
+        return jdbc.queryForObject("""
+                SELECT EXISTS(SELECT 1 FROM facility_translation_queue
+                               WHERE state IN ('READY','WAITING') AND due_at<=UTC_TIMESTAMP(6))
+                   AND EXISTS(SELECT 1 FROM facility_translation_usage
+                               WHERE id=1 AND total_calls<? AND (budget_day<>UTC_DATE() OR day_calls<?))
+                """, Boolean.class, settings.totalCalls(), settings.dailyCalls());
+    }
+
+    boolean installed() {
+        return jdbc.queryForObject("""
+                SELECT COUNT(*) FROM information_schema.TRIGGERS
+                 WHERE TRIGGER_SCHEMA=DATABASE() AND ACTION_TIMING='AFTER' AND (
+                   (EVENT_OBJECT_TABLE='toilet_translation' AND TRIGGER_NAME IN
+                     ('facility_refresh_ko_insert','facility_refresh_ko_update',
+                      'cache_toilet_translation_insert','cache_toilet_translation_update'))
+                   OR (EVENT_OBJECT_TABLE='toilet' AND TRIGGER_NAME='facility_refresh_visible'))
+                """, Integer.class) == 5;
+    }
+
+    // Short claim transaction. A crash releases the job via the lease, a later edit replaces its token.
+    Optional<Job> claim(boolean external) {
+        return tx.execute(status -> {
+            var job = jdbc.query("""
+                    SELECT toilet_id,attempts,previous_hash,name_unchanged,address_unchanged
+                      FROM facility_translation_queue
+                     WHERE state IN ('READY',?) AND due_at<=UTC_TIMESTAMP(6)
+                     ORDER BY is_backfill,due_at,toilet_id LIMIT 1 FOR UPDATE SKIP LOCKED
+                    """, (rs,n) -> new Job(rs.getLong(1), UUID.randomUUID().toString(), rs.getInt(2),
+                            rs.getString(3), rs.getBoolean(4), rs.getBoolean(5)), external ? "WAITING" : "READY")
+                    .stream().findFirst();
+            job.ifPresent(j -> jdbc.update("""
+                    UPDATE facility_translation_queue SET token=?, due_at=UTC_TIMESTAMP(6)+INTERVAL 3 MINUTE
+                     WHERE toilet_id=?
+                    """, j.token(), j.id()));
+            return job;
+        });
+    }
+
+    Optional<Source> source(Job job) {
+        var visibility = jdbc.query("""
+                SELECT t.visibility_version FROM toilet t
+                  JOIN facility_translation_queue q ON q.toilet_id=t.toilet_id
+                 WHERE t.toilet_id=? AND t.visibility_status='VISIBLE' AND q.token=?
+                """, (rs,n) -> rs.getLong(1), job.id(), job.token()).stream().findFirst();
+        if (visibility.isEmpty()) return Optional.empty();
+        Text ko = repository.find(job.id(), "ko", false).orElseThrow(Superseded::new);
+        return Optional.of(new Source(job, ko, visibility.get()));
+    }
+
+    Optional<Text> current(Source source, String locale) {
+        return repository.find(source.job().id(), locale, false);
+    }
+
+    // Check live canonical fields as well as the mirror. Never hold locks during an HTTP request.
+    private void verify(Source source, boolean lock) {
+        var job = source.job();
+        var found = jdbc.query("""
+                SELECT t.name, t.road_address, t.jibun_address FROM toilet t
+                  STRAIGHT_JOIN toilet_translation ko ON ko.toilet_id=t.toilet_id AND ko.locale='ko'
+                  STRAIGHT_JOIN facility_translation_queue q ON q.toilet_id=t.toilet_id
+                 WHERE t.toilet_id=? AND t.visibility_status='VISIBLE' AND t.visibility_version=?
+                   AND ko.source_hash=? AND ko.version=? AND q.token=? AND ko.source_hash=(
+                """ + SOURCE_HASH_SQL + ")" + (lock ? " FOR UPDATE" : ""), (rs,n) ->
+                        Objects.equals(rs.getString(1), source.korean().name())
+                        && Objects.equals(rs.getString(2), source.korean().roadAddress())
+                        && Objects.equals(rs.getString(3), source.korean().jibunAddress()),
+                job.id(), source.visibilityVersion(), source.korean().sourceHash(),
+                source.korean().version(), job.token());
+        if (found.isEmpty() || !found.getFirst()) throw new Superseded();
+    }
+
+    void reserve(Source source) {
+        reserve(source, () -> true);
+    }
+
+    void reserve(Source source, java.util.function.BooleanSupplier reserveCharacters) {
+        verify(source, false);
+        // The UTC day's counter and the cumulative ceiling are shared by all API instances.
+        if (jdbc.update("""
+                UPDATE facility_translation_usage
+                   SET day_calls=IF(budget_day=UTC_DATE(),day_calls+1,1),budget_day=UTC_DATE(),
+                       total_calls=total_calls+1
+                 WHERE id=1 AND total_calls<? AND (budget_day<>UTC_DATE() OR day_calls<?)
+                """, settings.totalCalls(), settings.dailyCalls()) != 1) throw new LimitReached();
+        if (!reserveCharacters.getAsBoolean()) throw new LimitReached();
+        // Either shared budget row might have been locked while visibility or the source changed.
+        verify(source, false);
+    }
+
+    void save(Source source, TranslationInput result, Optional<Text> previous, Text pivot) {
+        save(source, result, previous, pivot, false);
+    }
+
+    boolean reuse(Source source, String locale, Optional<Text> previous, Text pivot) {
+        return tx.execute(status -> {
+            var match = references.match(source.korean(), locale, pivot);
+            if (match.isEmpty()) return false;
+            // The reference and the destination stay locked through the cache event and commit.
+            save(source, match.get(), previous, pivot);
+            return true;
+        });
+    }
+
+    void save(Source source, TranslationInput result, Optional<Text> previous, Text pivot, boolean fresh) {
+        if (result.toiletId() != source.job().id() || !source.korean().sourceHash().equals(result.expectedSourceHash()))
+            throw new Superseded();
+        tx.executeWithoutResult(status -> {
+            verify(source, true);
+            long id = source.job().id();
+            if (pivot != null && !repository.find(id, pivot.locale(), true).equals(Optional.of(pivot)))
+                throw new Superseded();
+            if (previous.filter(row -> row.current() || row.manualOverride()).isPresent()
+                    || !repository.find(id, result.locale(), true).equals(previous)) throw new Superseded();
+            if (!translations.saveMachineTranslation(result)) throw new Superseded();
+            if (fresh) references.remember(result, pivot);
+        });
+    }
+
+    void finish(Job job, Outcome outcome) {
+        if (outcome == Outcome.DONE) {
+            jdbc.update("DELETE FROM facility_translation_queue WHERE toilet_id=? AND token=?",
+                    job.id(), job.token());
+            return;
+        }
+        if (outcome == Outcome.LIMIT) {
+            jdbc.update("""
+                    UPDATE facility_translation_queue SET due_at=UTC_DATE()+INTERVAL 1 DAY,last_error='LIMIT'
+                     WHERE toilet_id=? AND token=?
+                    """, job.id(), job.token());
+            return;
+        }
+        if (outcome == Outcome.WAITING) {
+            jdbc.update("""
+                    UPDATE facility_translation_queue SET state=?,last_error=NULL,due_at=UTC_TIMESTAMP(6)
+                     WHERE toilet_id=? AND token=?
+                    """, outcome.name(), job.id(), job.token());
+            return;
+        }
+        boolean stop = outcome == Outcome.REVIEW || job.attempts() >= 4;
+        int delay = switch (job.attempts()) { case 0 -> 60; case 1 -> 300; case 2 -> 1800; default -> 7200; };
+        jdbc.update("""
+                UPDATE facility_translation_queue SET state=?, attempts=attempts+1,
+                       due_at=TIMESTAMPADD(SECOND,?,UTC_TIMESTAMP(6)), last_error=?
+                 WHERE toilet_id=? AND token=?
+                """, stop ? "REVIEW" : "READY", delay, outcome.name(), job.id(), job.token());
+    }
+}
