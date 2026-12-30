@@ -362,7 +362,128 @@ class FacilityTranslationQueueMySqlTest {
                  WHERE state='READY' AND attempts=0 AND last_error IS NULL
                 """));
         queue.finish(claimNow(), REVIEW);
-        assertEquals(1, count("SELECT COUNT(*) FROM facility_translation_queue WHERE state='REVIEW' AND last_error='REVIEW'"));
+        assertEquals(1, count("SELECT COUNT(*) FROM facility_translation_queue WHERE state='REVIEW' AND last_error='REVIEW_UNKNOWN'"));
+    }
+
+    private void addressBackfill(long id, String road, int attempts) {
+        tx.executeWithoutResult(status -> {
+            jdbc.update("INSERT INTO toilet(toilet_id,name,road_address) VALUES(?, '테스트 시설', ?)", id, road);
+            translations.synchronizeKoreanSource(id);
+            String hash = jdbc.queryForObject(
+                    "SELECT source_hash FROM toilet_translation WHERE toilet_id=? AND locale='ko'", String.class, id);
+            for (String locale : java.util.List.of("en", "ja", "zh-cn", "zh-tw", "zh-hk")) {
+                String source = switch (locale) {
+                    case "en", "zh-tw" -> "GOOGLE_NMT_KO";
+                    case "zh-hk" -> "LOCAL_HK_FROM_TW_V1";
+                    default -> "GOOGLE_NMT_EN_PIVOT";
+                };
+                String addressSource = switch (locale) {
+                    case "en" -> "MOIS_JUSO_NO_RESULT";
+                    case "ja", "zh-cn" -> "UNAVAILABLE";
+                    default -> source;
+                };
+                boolean complete = locale.equals("zh-tw") || locale.equals("zh-hk");
+                assertTrue(translations.saveMachineTranslation(new TranslationInput(id, locale,
+                        complete ? "測試設施" : "Test facility", complete ? "測試路 12" : null, null,
+                        hash, source, addressSource)));
+            }
+            assertEquals(1, jdbc.update("""
+                    UPDATE facility_translation_queue SET is_backfill=TRUE, state='REVIEW', last_error='REVIEW',
+                           attempts=?, due_at=UTC_TIMESTAMP(6)-INTERVAL 1 DAY WHERE toilet_id=?
+                    """, attempts, id));
+        });
+    }
+
+    @Test void addressRecoveryIsIdempotentFencesOldWorkAndDoesNotSpendAnyQuota() {
+        addressBackfill(1, "가상시 예시로12", 1);
+        addressBackfill(2, "가상시 예시로 지하 12", 2);
+        String old = token();
+        int revision = count("SELECT SUM(revision) FROM web_cache_invalidation");
+        jdbc.update("UPDATE translation_nmt_allowance SET reserved=100, day_reserved=50");
+        jdbc.update("UPDATE facility_translation_usage SET total_calls=100, day_calls=2");
+        assertFalse(queue.callsRemaining());
+        assertEquals(2, queue.recoverAddresses());
+        String registered = token();
+        assertNotEquals(old, registered);
+        assertEquals(2, count("""
+                SELECT COUNT(*) FROM facility_translation_queue
+                 WHERE state='WAITING' AND is_backfill=TRUE AND last_error='AUTO_ADDR_V2' AND attempts=toilet_id
+                """));
+        queue.finish(new Job(1, old, 1, null, false, false), DONE);
+        assertEquals(0, queue.recoverAddresses());
+        assertEquals(registered, token());
+        assertFalse(queue.ready(true));
+        assertFalse(queue.ready(false));
+        assertEquals(1, count("SELECT COUNT(*) FROM facility_translation_usage WHERE total_calls=100 AND day_calls=2"));
+        assertEquals(1, count("SELECT COUNT(*) FROM translation_nmt_allowance WHERE reserved=100 AND day_reserved=50"));
+        assertEquals(revision, count("SELECT SUM(revision) FROM web_cache_invalidation"));
+        assertEquals(10, count("SELECT COUNT(*) FROM toilet_translation WHERE locale<>'ko' AND version=1"));
+    }
+
+    @Test void recoverySkipsIncompleteReviewedStaleHiddenOrUnrelatedRows() {
+        for (int id = 1; id <= 18; id++) addressBackfill(id, id == 1 ? "가상시 예시로 12" : "가상시 예시로12", 1);
+        jdbc.update("DELETE FROM toilet_translation WHERE toilet_id=2 AND locale='en'");
+        jdbc.update("UPDATE toilet_translation SET reviewed_at=UTC_TIMESTAMP() WHERE toilet_id=3 AND locale='ja'");
+        jdbc.update("UPDATE toilet_translation SET manual_override=TRUE WHERE toilet_id=4 AND locale='zh-tw'");
+        jdbc.update("UPDATE toilet_translation SET source_hash=REPEAT('0',64) WHERE toilet_id=5 AND locale='zh-hk'");
+        jdbc.update("UPDATE toilet SET name='동기화 대기' WHERE toilet_id=6");
+        jdbc.update("UPDATE toilet SET visibility_status='HIDDEN_PRIVATE' WHERE toilet_id=7");
+        jdbc.update("UPDATE facility_translation_queue SET is_backfill=FALSE WHERE toilet_id=8");
+        jdbc.update("UPDATE facility_translation_queue SET attempts=3 WHERE toilet_id=9");
+        jdbc.update("UPDATE facility_translation_queue SET previous_hash=REPEAT('0',64) WHERE toilet_id=10");
+        jdbc.update("UPDATE facility_translation_queue SET name_unchanged=TRUE WHERE toilet_id=11");
+        jdbc.update("UPDATE facility_translation_queue SET address_unchanged=TRUE WHERE toilet_id=12");
+        jdbc.update("UPDATE facility_translation_queue SET last_error='EN_ADDR_EMPTY' WHERE toilet_id=13");
+        jdbc.update("UPDATE facility_translation_queue SET attempts=0 WHERE toilet_id=14");
+        jdbc.update("""
+                UPDATE toilet_translation SET address_translation_source='NMT_ADDRESS_NUMBER_MISMATCH'
+                 WHERE toilet_id=15 AND locale='zh-cn'
+                """);
+        jdbc.update("DELETE FROM toilet_translation WHERE toilet_id=16 AND locale='zh-hk'");
+        jdbc.update("UPDATE toilet_translation SET manual_override=TRUE WHERE toilet_id=17 AND locale='en'");
+        jdbc.update("UPDATE facility_translation_queue SET state='READY' WHERE toilet_id=18");
+        assertEquals(0, queue.recoverAddresses());
+        assertEquals(17, count("SELECT COUNT(*) FROM facility_translation_queue WHERE state='REVIEW'"));
+        assertEquals(1, count("SELECT COUNT(*) FROM facility_translation_queue WHERE state='READY' AND toilet_id=18"));
+        assertEquals(0, count("SELECT total_calls FROM facility_translation_usage"));
+    }
+
+    @Test void onlyTheFirstEmptyAddressGetsOneSevenDayRecheck() {
+        createFacility();
+        queue.finish(claimNow(), REVIEW, "EN_ADDR_EMPTY");
+        assertEquals(1, count("""
+                SELECT COUNT(*) FROM facility_translation_queue
+                 WHERE state='WAITING' AND attempts=1 AND last_error='EN_ADDR_EMPTY'
+                   AND due_at BETWEEN UTC_TIMESTAMP(6)+INTERVAL 7 DAY-INTERVAL 1 MINUTE
+                                  AND UTC_TIMESTAMP(6)+INTERVAL 7 DAY
+                """));
+        assertFalse(queue.ready(true));
+        assertTrue(queue.claim(true).isEmpty());
+        queue.finish(claimNow(), REVIEW, "EN_ADDR_EMPTY");
+        assertEquals(1, count("""
+                SELECT COUNT(*) FROM facility_translation_queue
+                 WHERE state='REVIEW' AND attempts=2 AND last_error='EN_ADDR_EMPTY'
+                """));
+        jdbc.update("UPDATE facility_translation_queue SET due_at=UTC_TIMESTAMP(6)-INTERVAL 1 DAY");
+        assertTrue(queue.claim(true).isEmpty());
+        assertEquals(0, queue.recoverAddresses());
+        assertEquals(0, count("SELECT total_calls FROM facility_translation_usage"));
+    }
+
+    @Test void ambiguousOrUnsafeValuesKeepTheFirstQualityCodeAndNeverScheduleARecheck() {
+        createFacility();
+        for (String code : java.util.List.of("EN_ADDR_AMBIGUOUS", "EN_ADDR_DETAIL", "EN_ADDR_NUMBER",
+                "TW_ADDR_NUMBERS", "JA_NAME_UNSAFE", "CN_OUTPUT_FIELD_COUNT", "MANUAL_CONFLICT")) {
+            jdbc.update("UPDATE toilet SET name=? WHERE toilet_id=1", code);
+            translations.synchronizeKoreanSource(1);
+            Job job = claimNow();
+            assertEquals(0, job.attempts());
+            queue.finish(job, REVIEW, code);
+            assertEquals(code, jdbc.queryForObject("""
+                    SELECT last_error FROM facility_translation_queue WHERE state='REVIEW' AND attempts=1
+                    """, String.class));
+        }
+        assertEquals(0, count("SELECT total_calls FROM facility_translation_usage"));
     }
 
     @Test

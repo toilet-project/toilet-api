@@ -39,10 +39,11 @@ class FacilityTranslationRefreshMySqlTest {
         Runnable onEnglish = () -> {};
         boolean official = true;
         Stub() { super(null, null, null); }
-        @Override Optional<String> englishAddress(String korean, boolean road) {
+        @Override AddressLookup lookupAddress(String korean, boolean road) {
             assertFalse(TransactionSynchronizationManager.isActualTransactionActive());
             calls.add("address");
-            return official ? Optional.of("Example " + korean.split(" ")[1]) : Optional.empty();
+            return official ? AddressLookup.found("Example " + korean.split(" ")[1])
+                    : AddressLookup.failure(AddressIssue.MISMATCH);
         }
         @Override List<String> translate(String from, String to, List<String> values) {
             assertFalse(TransactionSynchronizationManager.isActualTransactionActive());
