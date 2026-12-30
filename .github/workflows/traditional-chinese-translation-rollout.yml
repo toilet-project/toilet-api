@@ -1,28 +1,23 @@
-name: Regional Traditional Chinese translation rollout
+name: Regional Traditional Chinese translation rollout (audit only)
 
 on:
   workflow_dispatch:
     inputs:
       stage:
-        description: Audit quality, pilot 400 rows, test packed segments, or translate and insert all eligible rows
+        description: Read-only quality audit of cached translations
         required: true
         type: choice
         options:
           - audit
-          - repair-pilot
-          - repair-tw
-          - pilot
-          - pack-pilot
-          - run
       confirmation:
-        description: Type REGIONAL_ZH_100_USD to acknowledge the USD 100 hard cap
-        required: true
+        description: Legacy input ignored. Google NMT and Translation LLM are disabled.
+        required: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: traditional-chinese-translation-${{ inputs.stage == 'pilot' && 'parallel-pilot' || 'rollout' }}
+  group: traditional-chinese-translation-rollout
   cancel-in-progress: false
 
 jobs:
@@ -35,12 +30,10 @@ jobs:
         shell: bash
         env:
           STAGE: ${{ inputs.stage }}
-          CONFIRMATION: ${{ inputs.confirmation }}
         run: |
           set -euo pipefail
-          test "$CONFIRMATION" = 'REGIONAL_ZH_100_USD'
-          [[ "$STAGE" == 'audit' || "$STAGE" == 'repair-pilot' || "$STAGE" == 'repair-tw' || "$STAGE" == 'pilot' || "$STAGE" == 'pack-pilot' || "$STAGE" == 'run' ]]
-          python3 -B -m unittest scripts/test_translation_korean_traditional.py
+          test "$STAGE" = 'audit'
+          python3 -B -m unittest scripts/test_translation_korean_traditional.py scripts/test_translation_offline.py
           python3 -m py_compile scripts/translation_korean_traditional.py
       - name: Prepare pinned Tunnel SSH transport
         shell: bash
@@ -53,10 +46,9 @@ jobs:
             -o "$RUNNER_TEMP/cloudflared.deb"
           printf '%s  %s\n' 660b348d473bba81997445b534e7eaefaf4c4e16331866922326c338a7013dd9 "$RUNNER_TEMP/cloudflared.deb" | sha256sum -c -
           dpkg-deb --extract "$RUNNER_TEMP/cloudflared.deb" "$RUNNER_TEMP/cloudflared-package"
-      - name: Translate on production host under fixed cost cap
+      - name: Audit cached translations without provider requests
         shell: bash
         env:
-          STAGE: ${{ inputs.stage }}
           TUNNEL_SERVICE_TOKEN_ID: ${{ secrets.TUNNEL_DEPLOY_ACCESS_CLIENT_ID }}
           TUNNEL_SERVICE_TOKEN_SECRET: ${{ secrets.TUNNEL_DEPLOY_ACCESS_CLIENT_SECRET }}
           EXPORT_SSH_KEY: ${{ secrets.MINI_PC_KEY }}
@@ -76,15 +68,6 @@ jobs:
           printf '%s\n' "$TUNNEL_KNOWN_HOSTS" > "$RUNNER_TEMP/traditional-rollout-hosts"
           ssh-keygen -y -P '' -f "$RUNNER_TEMP/traditional-rollout-key" >/dev/null
           export PATH="$RUNNER_TEMP/cloudflared-package/usr/bin:$PATH"
-          sample=()
-          cap=100
-          work=()
-          if test "$STAGE" = 'pilot'; then
-            sample=(--sample-rows 400)
-            cap=2
-            work=(--work-dir /tmp/toilet-traditional-parallel-pilot-20260923)
-          fi
-          if test "$STAGE" = 'pack-pilot'; then sample=(--sample-rows 400); fi
           timeout 345m ssh -F /dev/null -T -i "$RUNNER_TEMP/traditional-rollout-key" \
             -o IdentitiesOnly=yes -o BatchMode=yes -o PasswordAuthentication=no \
             -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$RUNNER_TEMP/traditional-rollout-hosts" \
@@ -93,7 +76,7 @@ jobs:
             -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 \
             -o 'ProxyCommand=cloudflared access ssh --hostname %h' \
             "$TUNNEL_SSH_USER@$TUNNEL_SSH_HOST" \
-            "python3 - '$STAGE' --project project-a89d2fb9-4c1a-4a14-98c --max-usd $cap ${work[*]} ${sample[*]}" \
+            "python3 - audit --project offline --max-usd 100" \
             < scripts/translation_korean_traditional.py \
             > traditional-chinese-translation-report.json
           python3 - <<'PY'
@@ -101,8 +84,8 @@ jobs:
           from pathlib import Path
           path = Path('traditional-chinese-translation-report.json')
           report = json.loads(path.read_text(encoding='utf-8'))
-          expected_cap = 2 if report.get('stage') == 'pilot' else 100
-          if report.get('costCapUsd') != expected_cap or report.get('stage') not in ('audit', 'repair-pilot', 'repair-tw', 'pilot', 'pack-pilot', 'run'):
+          expected_cap = 100
+          if report.get('costCapUsd') != expected_cap or report.get('stage') != 'audit':
               raise SystemExit('Invalid translation report')
           if report.get('estimatedCostUsd', expected_cap + 1) > expected_cap:
               raise SystemExit('Google cost cap exceeded')

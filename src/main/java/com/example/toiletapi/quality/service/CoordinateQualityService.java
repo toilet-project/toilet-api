@@ -213,7 +213,7 @@ public class CoordinateQualityService {
                                                              CreateMapDisplayGroupRequest request) {
         String displayName = trim(request.displayName());
         if (displayName == null) throw new IllegalArgumentException("지도에 표시할 그룹 이름을 입력해 주세요.");
-        String englishDisplayName = displayGroupTranslator.translate(displayName);
+        String englishDisplayName = translateGroupName(displayName);
         List<Long> markerToiletIds = request.markerToiletIds() == null ? List.of() : request.markerToiletIds().stream()
                 .filter(Objects::nonNull).distinct().toList();
         if (markerToiletIds.isEmpty() || markerToiletIds.size() != request.markerToiletIds().size()) {
@@ -276,7 +276,9 @@ public class CoordinateQualityService {
         }
 
         Long displayGroupId = displayGroupRepository.create(displayName, targetLatitude, targetLongitude, adminId);
-        displayGroupRepository.saveMachineEnglishDisplayName(displayGroupId, displayName, englishDisplayName);
+        if (englishDisplayName != null) {
+            displayGroupRepository.saveMachineEnglishDisplayName(displayGroupId, displayName, englishDisplayName);
+        }
         displayGroupRepository.replaceMembers(displayGroupId, finalToiletIds);
         revisionRepository.saveAll(revisions);
         movedToiletIds.forEach(toiletId -> auditLogService.record(adminId,
@@ -303,14 +305,23 @@ public class CoordinateQualityService {
                 && toilet.getLongitude().compareTo(longitude) == 0;
     }
 
+    private String translateGroupName(String displayName) {
+        try {
+            return displayGroupTranslator.translate(displayName);
+        } catch (DisplayGroupTranslator.BudgetDeferred deferred) {
+            // Leave English absent or stale so the scheduled backfill can retry it.
+            return null;
+        }
+    }
+
     public ToiletDisplayGroupResponse saveDisplayGroup(Long adminId, String groupKey, SaveToiletDisplayGroupRequest request) {
         String displayName = trim(request.displayName());
         if (displayName == null) throw new IllegalArgumentException("지도에 표시할 이름을 입력해 주세요.");
         Long displayGroupId = request.displayGroupId();
         String englishDisplayName = displayGroupId == null
-                ? displayGroupTranslator.translate(displayName)
+                ? translateGroupName(displayName)
                 : displayGroupRepository.findCurrentEnglishDisplayName(displayGroupId, displayName)
-                        .orElseGet(() -> displayGroupTranslator.translate(displayName));
+                        .orElseGet(() -> translateGroupName(displayName));
         DuplicateCoordinateGroupResponse coordinateGroup = findGroup(groupKey);
         List<Long> toiletIds = request.toiletIds() == null ? List.of() : request.toiletIds().stream()
                 .filter(Objects::nonNull).distinct().toList();
@@ -333,7 +344,9 @@ public class CoordinateQualityService {
             }
             displayGroupRepository.update(displayGroupId, displayName, adminId);
         }
-        displayGroupRepository.saveMachineEnglishDisplayName(displayGroupId, displayName, englishDisplayName);
+        if (englishDisplayName != null) {
+            displayGroupRepository.saveMachineEnglishDisplayName(displayGroupId, displayName, englishDisplayName);
+        }
         displayGroupRepository.replaceMembers(displayGroupId, toiletIds);
         auditLogService.record(adminId, AuditAction.TOILET_DISPLAY_GROUP_SAVED, "TOILET_DISPLAY_GROUP",
                 displayGroupId, Map.of("displayName", displayName, "memberCount", toiletIds.size(), "groupKey", groupKey));

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prepare, translate, and audit the isolated 1,000-row English pilot."""
+"""Prepare and audit English pilot data. Google requests require the API's shared allowance."""
 
 from __future__ import annotations
 
@@ -7,7 +7,6 @@ import argparse
 import csv
 import datetime as dt
 import hashlib
-import html
 import json
 import os
 import re
@@ -25,7 +24,6 @@ HANGUL = re.compile(r"[\uac00-\ud7a3]")
 NUMBER = re.compile(r"\d+(?:[.-]\d+)*")
 JUSO_UNSUPPORTED = re.compile(r"[%=><\[\]]+")
 HEX64 = re.compile(r"[0-9a-f]{64}")
-GOOGLE_ENDPOINT = "https://translation.googleapis.com/language/translate/v2"
 JUSO_ENDPOINT = "https://business.juso.go.kr/addrlink/addrEngApi.do"
 PROVIDER_SOURCE = "PILOT_GOOGLE_NMT_JUSO"
 PROVIDER_SOURCE_PATTERN = re.compile(r"[A-Z0-9_]{1,40}")
@@ -115,20 +113,6 @@ def validate_source(rows: list[dict], expected_count: int) -> dict:
     }
 
 
-def post_json(url: str, payload: dict, attempts: int = 3) -> dict:
-    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    request = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
-    for attempt in range(attempts):
-        try:
-            with urllib.request.urlopen(request, timeout=30) as response:
-                return json.loads(response.read().decode("utf-8"))
-        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError):
-            if attempt + 1 == attempts:
-                raise
-            time.sleep(2 ** attempt)
-    raise AssertionError("unreachable")
-
-
 def get_json(url: str, params: dict[str, str], attempts: int = 3) -> dict:
     request_url = url + "?" + urllib.parse.urlencode(params)
     for attempt in range(attempts):
@@ -142,15 +126,9 @@ def get_json(url: str, params: dict[str, str], attempts: int = 3) -> dict:
     raise AssertionError("unreachable")
 
 
-def translate_names(names: list[str], api_key: str) -> list[str]:
-    response = post_json(
-        GOOGLE_ENDPOINT + "?" + urllib.parse.urlencode({"key": api_key}),
-        {"q": names, "source": "ko", "target": "en", "format": "text"},
-    )
-    translations = response.get("data", {}).get("translations", [])
-    if len(translations) != len(names):
-        raise RuntimeError("Google Translation returned an unexpected result count")
-    return [html.unescape(item["translatedText"]).strip() for item in translations]
+def translate_names(names: list[str], api_key: str | None = None) -> list[str]:
+    # Both historical full and pilot commands arrive here only for cache misses.
+    raise RuntimeError("Google translation blocked: no shared free allowance in this script")
 
 
 def normalize_spaces(value: str) -> str:
@@ -191,10 +169,6 @@ def translate_address(address: str, api_key: str, address_kind: str) -> str:
 
 
 def translate(args: argparse.Namespace) -> None:
-    google_key = os.environ.get("GOOGLE_TRANSLATION_API_KEY", "").strip()
-    juso_key = os.environ.get("JUSO_ENGLISH_API_KEY", "").strip()
-    if not google_key or not juso_key:
-        raise RuntimeError("GOOGLE_TRANSLATION_API_KEY and JUSO_ENGLISH_API_KEY are required")
     provider_source = os.environ.get("TRANSLATION_PROVIDER_SOURCE", PROVIDER_SOURCE).strip()
     if not PROVIDER_SOURCE_PATTERN.fullmatch(provider_source):
         raise RuntimeError("TRANSLATION_PROVIDER_SOURCE is invalid")
@@ -204,7 +178,10 @@ def translate(args: argparse.Namespace) -> None:
     pending = [row for row in rows if row["toiletId"] not in completed]
     for offset in range(0, len(pending), args.batch_size):
         batch = pending[offset: offset + args.batch_size]
-        translated_names = translate_names([str(row["name"]) for row in batch], google_key)
+        translated_names = translate_names([str(row["name"]) for row in batch])
+        juso_key = os.environ.get("JUSO_ENGLISH_API_KEY", "").strip()
+        if not juso_key:
+            raise RuntimeError("JUSO_ENGLISH_API_KEY is required")
 
         def address_result(source: dict) -> tuple[str, str | None, str | None]:
             kind, address = selected_address(source)

@@ -1,11 +1,11 @@
-name: Full English translation rollout
+name: Full English translation rollout (offline validation only)
 
 on:
   workflow_dispatch:
     inputs:
       confirmation:
-        description: Type TRANSLATE_ALL_VISIBLE to translate and save all eligible visible toilets
-        required: true
+        description: Legacy input ignored. Google translation is disabled.
+        required: false
       max_google_characters:
         description: Hard safety cap for Google NMT characters
         required: true
@@ -19,28 +19,35 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  translate:
+  validate:
     runs-on: ubuntu-latest
     timeout-minutes: 360
     steps:
       - uses: actions/checkout@v4
 
-      - name: Validate explicit approval and tooling
+      - name: Validate offline tooling
         shell: bash
         env:
-          CONFIRMATION: ${{ inputs.confirmation }}
           MAX_GOOGLE_CHARACTERS: ${{ inputs.max_google_characters }}
         run: |
           set -euo pipefail
-          test "$CONFIRMATION" = 'TRANSLATE_ALL_VISIBLE'
           [[ "$MAX_GOOGLE_CHARACTERS" =~ ^[0-9]+$ ]]
           test "$MAX_GOOGLE_CHARACTERS" -ge 1
           test "$MAX_GOOGLE_CHARACTERS" -le 650000
           bash -n scripts/collect-translation-full-source.sh
           bash -n scripts/apply-translation-full-results.sh
           bash -n scripts/run-translation-full-remote.sh
-          python3 -B -m unittest scripts/test_translation_pilot.py scripts/test_translation_full.py
+          python3 -B -m unittest scripts/test_translation_pilot.py scripts/test_translation_full.py scripts/test_translation_offline.py
+          echo "::notice::공용 무료 한도를 확인하지 못하는 Google 번역은 중단했습니다. 로컬 검증만 수행했습니다."
 
+  translate:
+    # The historical character cap does not reserve from translation_nmt_allowance.
+    if: ${{ false }}
+    needs: validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
       - name: Prepare pinned Tunnel SSH transport
         shell: bash
         run: |
