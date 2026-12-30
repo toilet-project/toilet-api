@@ -54,16 +54,17 @@ final class FacilityTranslationRefresh {
         boolean waiting = false;
         for (String locale : LOCALES) {
             Optional<Text> previous = queue.current(source, locale);
+            boolean fill = previous.filter(FacilityTranslationQueue::missingAddress).isPresent();
             if (previous.isPresent()) {
                 Text row = previous.get();
                 // A reviewed translation is never overwritten, even when its source is outdated.
-                if (row.manualOverride() || row.current()) {
+                if (row.manualOverride() || (row.current() && !fill)) {
                     review |= !row.current() || !present(row.name()) || !hasAddress(row);
                     continue;
                 }
             }
             // Never reuse data from an older edit when several changes have been coalesced.
-            Text reusable = previous.filter(row -> row.sourceHash().equals(source.job().previousHash()))
+            Text reusable = previous.filter(row -> fill || row.sourceHash().equals(source.job().previousHash()))
                     .orElse(null);
             // Never dispatch zh-HK to a separately billed model or copy another facility's derived row.
             if (locale.equals("zh-hk")) {
@@ -84,15 +85,24 @@ final class FacilityTranslationRefresh {
                     continue;
                 }
             }
-            if (queue.reuse(source, locale, previous, pivot)) continue;
+            if (fill && pivot != null && !officialPivot(pivot)) {
+                review = true;
+                continue;
+            }
+            if (!fill && queue.reuse(source, locale, previous, pivot)) continue;
             if (!allowCalls) {
                 waiting = true;
                 continue;
             }
+            boolean keepName = fill || keepName(source.job(), reusable);
             TranslationInput result;
             try {
-                result = locale.equals("en") ? english(source, reusable)
-                        : localized(source, locale, pivot == null ? source.korean() : pivot, reusable);
+                result = locale.equals("en") ? english(source, reusable, keepName)
+                        : localized(source, locale, pivot == null ? source.korean() : pivot, reusable, keepName);
+                if (fill && !present(result.roadAddress()) && !present(result.jibunAddress())) {
+                    review = true;
+                    continue;
+                }
             } catch (InvalidText rejected) {
                 review = true;
                 rejectedText = true;
@@ -104,7 +114,7 @@ final class FacilityTranslationRefresh {
                 retry = true;
                 continue;
             }
-            boolean fresh = !keepName(source.job(), reusable) && !keepAddress(source.job(), reusable);
+            boolean fresh = !keepName && !keepAddress(source.job(), reusable);
             queue.save(source, result, previous, pivot, fresh);
             review |= !present(result.roadAddress()) && !present(result.jibunAddress());
         }
@@ -155,13 +165,12 @@ final class FacilityTranslationRefresh {
                 .replace('戶', '户').replace('裡', '裏').replace('啟', '啓').replace('悅', '悦');
     }
 
-    private TranslationInput english(Source source, Text old) {
+    private TranslationInput english(Source source, Text old, boolean keepName) {
         Text ko = source.korean();
         boolean keepAddress = keepAddress(source.job(), old);
         String road = keepAddress ? old.roadAddress() : officialAddress(source, ko.roadAddress(), true);
         String jibun = keepAddress ? old.jibunAddress()
                 : road == null ? officialAddress(source, ko.jibunAddress(), false) : null;
-        boolean keepName = keepName(source.job(), old);
         String name = keepName ? old.name() : translate(source, "ko", "en", List.of(ko.name()), true).getFirst();
         return new TranslationInput(ko.toiletId(), "en", name, road, jibun, ko.sourceHash(),
                 keepName ? old.source() : "GOOGLE_NMT_KO", keepAddress ? old.addressSource()
@@ -184,8 +193,7 @@ final class FacilityTranslationRefresh {
                 .filter(value -> acceptable(address, value, 500)).orElse(null);
     }
 
-    private TranslationInput localized(Source source, String locale, Text base, Text old) {
-        boolean keepName = keepName(source.job(), old);
+    private TranslationInput localized(Source source, String locale, Text base, Text old, boolean keepName) {
         boolean keepAddress = keepAddress(source.job(), old) && hasAddress(base);
         List<String> fields = new ArrayList<>();
         if (!keepName) fields.add(base.name());

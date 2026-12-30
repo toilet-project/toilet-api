@@ -152,11 +152,40 @@ final class FacilityTranslationQueue {
             long id = source.job().id();
             if (pivot != null && !repository.find(id, pivot.locale(), true).equals(Optional.of(pivot)))
                 throw new Superseded();
-            if (previous.filter(row -> row.current() || row.manualOverride()).isPresent()
+            if (previous.filter(row -> row.manualOverride() || (row.current()
+                    && !addressFillOnly(row, result, pivot))).isPresent()
                     || !repository.find(id, result.locale(), true).equals(previous)) throw new Superseded();
             if (!translations.saveMachineTranslation(result)) throw new Superseded();
             if (fresh) references.remember(result, pivot);
         });
+    }
+
+    // Only our own name-only machine rows are eligible, never an existing address or a reviewed name.
+    static boolean missingAddress(Text row) {
+        if (!row.current() || row.manualOverride() || row.reviewedAt() != null
+                || !"MACHINE_TRANSLATED".equals(row.status()) || !"NO_RESULT".equals(row.addressStatus())
+                || row.name() == null || row.name().isBlank()
+                || row.roadAddress() != null || row.jibunAddress() != null) return false;
+        return switch (row.locale()) {
+            case "en" -> "GOOGLE_NMT_KO".equals(row.source()) && "MOIS_JUSO_NO_RESULT".equals(row.addressSource());
+            case "ja", "zh-cn" -> "GOOGLE_NMT_EN_PIVOT".equals(row.source()) && "UNAVAILABLE".equals(row.addressSource());
+            default -> false;
+        };
+    }
+
+    static boolean officialPivot(Text en) {
+        return en != null && en.current() && !en.manualOverride() && "en".equals(en.locale())
+                && "TRANSLATED".equals(en.addressStatus()) && "MOIS_JUSO_ORIGINAL".equals(en.addressSource())
+                && (en.roadAddress() != null || en.jibunAddress() != null);
+    }
+
+    private static boolean addressFillOnly(Text row, TranslationInput input, Text pivot) {
+        if (!missingAddress(row) || !row.name().equals(input.name()) || !row.source().equals(input.source())
+                || !row.sourceHash().equals(input.expectedSourceHash())
+                || (input.roadAddress() == null && input.jibunAddress() == null)) return false;
+        return row.locale().equals("en")
+                ? pivot == null && "MOIS_JUSO_ORIGINAL".equals(input.addressSource())
+                : officialPivot(pivot) && "GOOGLE_NMT_EN_PIVOT".equals(input.addressSource());
     }
 
     void finish(Job job, Outcome outcome) {
