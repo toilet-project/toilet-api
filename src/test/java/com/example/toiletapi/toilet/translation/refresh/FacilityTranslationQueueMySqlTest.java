@@ -59,15 +59,28 @@ class FacilityTranslationQueueMySqlTest {
                 new ClassPathResource("db/migration/V29__track_translation_address_status.sql"),
                 new ClassPathResource("db/migration/V57__translation_nmt_allowance.sql"),
                 new ClassPathResource("db/migration/V58__facility_translation_refresh.sql"),
+                new ClassPathResource("db/migration/V59__verified_translation_month.sql"),
                 new ClassPathResource("db/cache-revalidation/V4__translation_cache_events.sql"),
                 new ClassPathResource("db/translation-refresh/install.sql")).execute(db);
         return db;
+    }
+
+    static void approveMonth(JdbcTemplate jdbc) {
+        jdbc.update("""
+            INSERT INTO translation_nmt_allowance VALUES(DATE_FORMAT(UTC_DATE(),'%Y-%m'),30000,0,UTC_DATE(),0)
+            """);
+        jdbc.update("""
+            INSERT INTO translation_month_control
+            SELECT DATE_FORMAT(UTC_DATE(),'%Y-%m'),total_calls,3000,30000,UTC_TIMESTAMP(6)
+            FROM facility_translation_usage WHERE id=1
+            """);
     }
 
     @BeforeEach
     void setup() {
         db = setupDatabase();
         jdbc = new JdbcTemplate(db);
+        approveMonth(jdbc);
         tx = new TransactionTemplate(new DataSourceTransactionManager(db));
         var repository = new ToiletTranslationRepository(new NamedParameterJdbcTemplate(db));
         translations = new ToiletTranslationService(repository);
@@ -243,7 +256,7 @@ class FacilityTranslationQueueMySqlTest {
     }
 
     @Test
-    void dayLimitDefersWithoutConsumingRetriesAndCumulativeLimitSurvivesDayChange() {
+    void dayLimitDefersWithoutConsumingRetriesAndMonthLimitSurvivesDayChange() {
         Source first = start();
         queue.reserve(first);
         queue.reserve(first);
@@ -259,6 +272,51 @@ class FacilityTranslationQueueMySqlTest {
         assertThrows(LimitReached.class, () -> queue.reserve(second));
         assertEquals(1, count("SELECT day_calls FROM facility_translation_usage"));
         assertEquals(3, count("SELECT total_calls FROM facility_translation_usage"));
+    }
+
+    @Test void missingStaleFutureOrRestoredCountersCannotStartANewPeriod() {
+        Source source = start();
+        jdbc.update("UPDATE facility_translation_usage SET total_calls=2190,budget_day=UTC_DATE()+INTERVAL 1 DAY");
+        jdbc.update("UPDATE translation_month_control SET call_start=2190");
+        assertFalse(queue.callsRemaining());
+        assertThrows(LimitReached.class, () -> queue.reserve(source));
+        jdbc.update("UPDATE facility_translation_usage SET budget_day=UTC_DATE(),total_calls=2189");
+        assertFalse(queue.callsRemaining());
+        assertThrows(LimitReached.class, () -> queue.reserve(source));
+        jdbc.update("UPDATE facility_translation_usage SET total_calls=2190");
+        jdbc.update("DELETE FROM translation_month_control");
+        assertFalse(queue.callsRemaining());
+        assertThrows(LimitReached.class, () -> queue.reserve(source));
+        assertEquals(2190, count("SELECT total_calls FROM facility_translation_usage"));
+    }
+
+    @Test void verifiedMonthUsesOffsetAndOneAtomicReservationAcrossWorkers() throws Exception {
+        Source source = start();
+        jdbc.update("UPDATE facility_translation_usage SET total_calls=3190");
+        jdbc.update("UPDATE translation_month_control SET call_start=3190,call_limit=1");
+        assertTrue(queue.callsRemaining());
+        try (var pool = java.util.concurrent.Executors.newFixedThreadPool(5)) {
+            var attempts = java.util.stream.IntStream.range(0, 8).mapToObj(i -> pool.submit(() -> {
+                try { queue.reserve(source); return 1; }
+                catch (LimitReached exhausted) { return 0; }
+            })).toList();
+            int accepted=0;
+            for (var attempt:attempts) accepted+=attempt.get();
+            assertEquals(1, accepted);
+        }
+        assertEquals(3191,count("SELECT total_calls FROM facility_translation_usage"));
+        assertFalse(queue.callsRemaining());
+        jdbc.update("UPDATE facility_translation_usage SET budget_day=UTC_DATE()-INTERVAL 1 DAY");
+        assertThrows(LimitReached.class, () -> queue.reserve(source));
+    }
+
+    @Test void rollingBackTheOuterWorkNeverRefundsCalls() {
+        Source source = start();
+        tx.executeWithoutResult(status -> {
+            queue.reserve(source);
+            status.setRollbackOnly();
+        });
+        assertEquals(1,count("SELECT total_calls FROM facility_translation_usage"));
     }
 
     @Test

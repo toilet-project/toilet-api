@@ -28,7 +28,8 @@ class TranslationCharacterBudgetMySqlTest {
         var db = NativeMySqlFixture.create();
         jdbc = new JdbcTemplate(db);
         manager = new DataSourceTransactionManager(db);
-        new ResourceDatabasePopulator(new ClassPathResource("db/migration/V57__translation_nmt_allowance.sql"))
+        new ResourceDatabasePopulator(new ClassPathResource("db/migration/V57__translation_nmt_allowance.sql"),
+                new ClassPathResource("db/migration/V59__verified_translation_month.sql"))
                 .execute(db);
         budget = at("2026-12-28T12:00:00Z");
     }
@@ -42,6 +43,7 @@ class TranslationCharacterBudgetMySqlTest {
                 INSERT INTO translation_nmt_allowance(budget_month,allocation,budget_day,day_reserved)
                  VALUES('2026-12',?,'2026-12-01',0)
                 """, limit);
+        jdbc.update("INSERT INTO translation_month_control VALUES('2026-12',2190,3000,30000,UTC_TIMESTAMP(6))");
     }
 
     private int used() {
@@ -93,8 +95,8 @@ class TranslationCharacterBudgetMySqlTest {
     }
 
     @Test void simultaneousDayChangeResetsOnlyDailyUsageAndOnlyOnce() throws Exception {
-        allocate(450_000);
-        jdbc.update("UPDATE translation_nmt_allowance SET reserved=400000, day_reserved=15000");
+        allocate(30_000);
+        jdbc.update("UPDATE translation_nmt_allowance SET reserved=15000, day_reserved=15000");
         try (var pool = Executors.newFixedThreadPool(5)) {
             List<Future<Boolean>> calls = java.util.stream.IntStream.range(0, 10)
                     .mapToObj(i -> pool.submit(() -> budget.reserve(List.of("가".repeat(3000))))).toList();
@@ -103,11 +105,11 @@ class TranslationCharacterBudgetMySqlTest {
             assertEquals(5, permitted);
         }
         assertFalse(budget.available());
-        assertEquals(415_000, used());
+        assertEquals(30_000, used());
         assertEquals(15_000, jdbc.queryForObject("SELECT day_reserved FROM translation_nmt_allowance", Integer.class));
-        assertTrue(at("2026-12-29T08:02:00Z").reserve(List.of("abc")));
-        assertEquals(415_003, used());
-        assertEquals(3, jdbc.queryForObject("SELECT day_reserved FROM translation_nmt_allowance", Integer.class));
+        assertFalse(at("2026-12-29T08:02:00Z").reserve(List.of("abc")));
+        assertEquals(30_000, used());
+        assertEquals(15_000, jdbc.queryForObject("SELECT day_reserved FROM translation_nmt_allowance", Integer.class));
     }
 
     @Test void unverifiedLegacyMonthIsNotAutomaticallyGrantedANewDay() {

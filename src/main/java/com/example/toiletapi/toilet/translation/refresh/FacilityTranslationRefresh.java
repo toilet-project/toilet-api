@@ -10,12 +10,16 @@ import java.util.List;
 import java.util.Optional;
 import java.util.regex.MatchResult;
 import java.util.regex.Pattern;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /** Each saved locale is a checkpoint. English supplies Japanese and Simplified Chinese only. */
 final class FacilityTranslationRefresh {
+    private static final Logger log = LoggerFactory.getLogger(FacilityTranslationRefresh.class);
     private static final Pattern INVALID = Pattern.compile("[\\p{IsHangul}\\p{Cc}<>]");
     private static final Pattern NUMBER = Pattern.compile("[0-9]+(?:-[0-9]+)*");
     private static final Pattern HAN = Pattern.compile("\\p{IsHan}");
+    private static final Pattern JAPANESE = Pattern.compile("[\\p{IsHan}\\p{IsHiragana}\\p{IsKatakana}]");
     private static final String HONG_KONG_SOURCE = "LOCAL_HK_FROM_TW_V1";
     private static final List<String> LOCALES = List.of("en", "ja", "zh-cn", "zh-tw", "zh-hk");
     private final FacilityTranslationQueue queue;
@@ -104,20 +108,28 @@ final class FacilityTranslationRefresh {
                     continue;
                 }
             } catch (InvalidText rejected) {
-                review = true;
                 rejectedText = true;
                 continue;
             } catch (LimitReached exhausted) {
-                // A preceding failed locale must not get unlimited retries on a small daily allowance.
-                return retry || rejectedText ? Outcome.RETRY : Outcome.LIMIT;
+                // A known quality failure must never be retried merely because a sibling hit a limit.
+                if (rejectedText) return Outcome.REVIEW;
+                return retry ? Outcome.RETRY : Outcome.LIMIT;
             } catch (IllegalStateException providerFailure) {
                 retry = true;
+                continue;
+            }
+            if (REJECTED_ADDRESS.equals(result.addressSource())) {
+                // Never replace any earlier translation or seed a reuse reference with a partial result.
+                if (previous.isEmpty() && (pivot == null || officialPivot(pivot)))
+                    queue.save(source, result, previous, pivot);
+                rejectedText = true;
                 continue;
             }
             boolean fresh = !keepName && !keepAddress(source.job(), reusable);
             queue.save(source, result, previous, pivot, fresh);
             review |= !present(result.roadAddress()) && !present(result.jibunAddress());
         }
+        if (rejectedText) return Outcome.REVIEW;
         if (retry) return Outcome.RETRY;
         if (waiting) return Outcome.WAITING;
         if (review) return Outcome.REVIEW;
@@ -138,9 +150,14 @@ final class FacilityTranslationRefresh {
         String road = keepAddress ? old.roadAddress() : hongKongSpelling(tw.roadAddress());
         String jibun = keepAddress ? old.jibunAddress() : hongKongSpelling(tw.jibunAddress());
         if (!acceptable(ko.name(), name, 255) || !HAN.matcher(name).find()
-                || (ko.name().contains("화장실") && !name.contains("洗手間") && !name.contains("廁"))
-                || !validChineseAddress(ko.roadAddress(), road) || !validChineseAddress(ko.jibunAddress(), jibun))
+                || (ko.name().contains("화장실") && !name.contains("洗手間") && !name.contains("廁"))) {
+            diagnostic("zh-hk", "name", HAN.matcher(name).find() ? Issue.LOCAL_NAME : Issue.MISSING_SCRIPT);
             return Optional.empty();
+        }
+        if (!validChineseAddress(ko.roadAddress(), road) || !validChineseAddress(ko.jibunAddress(), jibun)) {
+            diagnostic("zh-hk", "address", Issue.LOCAL_ADDRESS);
+            return Optional.empty();
+        }
         return Optional.of(new TranslationInput(ko.toiletId(), "zh-hk", name, road, jibun, ko.sourceHash(),
                 keepName ? old.source() : HONG_KONG_SOURCE, keepAddress ? old.addressSource() : HONG_KONG_SOURCE));
     }
@@ -171,7 +188,7 @@ final class FacilityTranslationRefresh {
         String road = keepAddress ? old.roadAddress() : officialAddress(source, ko.roadAddress(), true);
         String jibun = keepAddress ? old.jibunAddress()
                 : road == null ? officialAddress(source, ko.jibunAddress(), false) : null;
-        String name = keepName ? old.name() : translate(source, "ko", "en", List.of(ko.name()), true).getFirst();
+        String name = keepName ? old.name() : translate(source, "ko", "en", List.of(ko.name()), true).values().getFirst();
         return new TranslationInput(ko.toiletId(), "en", name, road, jibun, ko.sourceHash(),
                 keepName ? old.source() : "GOOGLE_NMT_KO", keepAddress ? old.addressSource()
                 : road != null || jibun != null ? "MOIS_JUSO_ORIGINAL" : "MOIS_JUSO_NO_RESULT");
@@ -199,38 +216,71 @@ final class FacilityTranslationRefresh {
         if (!keepName) fields.add(base.name());
         if (!keepAddress && present(base.roadAddress())) fields.add(base.roadAddress());
         if (!keepAddress && present(base.jibunAddress())) fields.add(base.jibunAddress());
-        var values = translate(source, base.locale(), locale, fields, !keepName).iterator();
+        var batch = translate(source, base.locale(), locale, fields, !keepName);
+        var values = batch.values().iterator();
         String name = keepName ? old.name() : values.next();
-        String road = keepAddress ? old.roadAddress() : present(base.roadAddress()) ? values.next() : null;
-        String jibun = keepAddress ? old.jibunAddress() : present(base.jibunAddress()) ? values.next() : null;
         String method = switch (locale) {
             case "zh-tw" -> "GOOGLE_NMT_KO";
             default -> "GOOGLE_NMT_EN_PIVOT";
         };
+        if (batch.addressRejected()) {
+            if (!(locale.equals("ja") ? JAPANESE : HAN).matcher(name).find()) {
+                diagnostic(locale, "name", Issue.MISSING_SCRIPT);
+                throw new InvalidText();
+            }
+            return new TranslationInput(base.toiletId(), locale, name, null, null,
+                    source.korean().sourceHash(), method, REJECTED_ADDRESS);
+        }
+        String road = keepAddress ? old.roadAddress() : present(base.roadAddress()) ? values.next() : null;
+        String jibun = keepAddress ? old.jibunAddress() : present(base.jibunAddress()) ? values.next() : null;
         return new TranslationInput(base.toiletId(), locale, name, road, jibun, source.korean().sourceHash(),
                 keepName ? old.source() : method, keepAddress ? old.addressSource()
                 : hasAddress(base) ? method : "UNAVAILABLE");
     }
 
-    private List<String> translate(Source source, String from, String target, List<String> fields, boolean hasName) {
-        if (fields.isEmpty()) return List.of();
+    private record Batch(List<String> values, boolean addressRejected) {}
+
+    private Batch translate(Source source, String from, String target, List<String> fields, boolean hasName) {
+        if (fields.isEmpty()) return new Batch(List.of(), false);
         queue.reserve(source, () -> budget.reserve(fields));
         var translated = provider.translate(from, target, fields);
-        if (translated.size() != fields.size()) throw new InvalidText();
-        for (int i = 0; i < fields.size(); i++) {
-            if (!acceptable(fields.get(i), translated.get(i), hasName && i == 0 ? 255 : 500))
-                throw new InvalidText();
+        if (translated.size() != fields.size()) {
+            diagnostic(target, "response", Issue.FIELD_COUNT);
+            throw new InvalidText();
         }
-        return translated;
+        boolean addressRejected = false;
+        for (int i = 0; i < fields.size(); i++) {
+            boolean name = hasName && i == 0;
+            Issue issue = issue(fields.get(i), translated.get(i), name ? 255 : 500);
+            if (issue == null) continue;
+            diagnostic(target, name ? "name" : "address", issue);
+            // Only a number mismatch confined to addresses can leave a validated name.
+            // Never retain either address, even when just one of the two failed.
+            if (name || !hasName || issue != Issue.NUMBERS) throw new InvalidText();
+            addressRejected = true;
+        }
+        return addressRejected ? new Batch(List.of(translated.getFirst()), true) : new Batch(translated, false);
     }
 
     private static boolean present(String value) { return value != null && !value.isBlank(); }
     private static boolean hasAddress(Text t) { return present(t.roadAddress()) || present(t.jibunAddress()); }
     private static class InvalidText extends RuntimeException {}
 
+    private enum Issue { EMPTY, LENGTH, UNSAFE, NUMBERS, FIELD_COUNT, MISSING_SCRIPT, LOCAL_NAME, LOCAL_ADDRESS }
+
+    private static void diagnostic(String locale, String field, Issue issue) {
+        log.info("Facility translation review: locale={} field={} reason={}", locale, field, issue);
+    }
+
     static boolean acceptable(String source, String value, int limit) {
-        return present(source) && present(value) && value.length() <= limit && !INVALID.matcher(value).find()
-                && numbers(source).equals(numbers(value));
+        return issue(source, value, limit) == null;
+    }
+
+    private static Issue issue(String source, String value, int limit) {
+        if (!present(source) || !present(value)) return Issue.EMPTY;
+        if (value.length() > limit) return Issue.LENGTH;
+        if (INVALID.matcher(value).find()) return Issue.UNSAFE;
+        return numbers(source).equals(numbers(value)) ? null : Issue.NUMBERS;
     }
 
     private static List<String> numbers(String text) {

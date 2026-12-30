@@ -34,6 +34,8 @@ class FacilityTranslationRefreshMySqlTest {
         final List<String> calls = new ArrayList<>();
         String failLocale;
         String invalid;
+        String badAddressLocale;
+        String badAddress = "測試路 99";
         Runnable onEnglish = () -> {};
         boolean official = true;
         Stub() { super(null, null, null); }
@@ -54,6 +56,11 @@ class FacilityTranslationRefreshMySqlTest {
                 else if (to.equals("zh-tw")) result.add(invalid == null ? "測試公共廁所" : invalid);
                 else result.add("Name " + to);
             }
+            if (to.equals(badAddressLocale) && values.size() > 1) {
+                if (to.equals("ja")) result.set(0, "テスト");
+                if (to.equals("zh-cn")) result.set(0, "测试");
+                result.set(1, badAddress);
+            }
             return result;
         }
     }
@@ -61,6 +68,7 @@ class FacilityTranslationRefreshMySqlTest {
     @BeforeEach void setup() {
         var db = FacilityTranslationQueueMySqlTest.setupDatabase();
         jdbc = new JdbcTemplate(db);
+        FacilityTranslationQueueMySqlTest.approveMonth(jdbc);
         var repository = new ToiletTranslationRepository(new NamedParameterJdbcTemplate(db));
         translations = new ToiletTranslationService(repository);
         queue = new FacilityTranslationQueue(jdbc, new TransactionTemplate(new DataSourceTransactionManager(db)),
@@ -327,6 +335,64 @@ class FacilityTranslationRefreshMySqlTest {
         assertEquals(List.of("address"), provider.calls);
         assertEquals(3, count("SELECT COUNT(*) FROM toilet_translation WHERE version=1"
                 + " AND address_translation_status='NO_RESULT'"));
+    }
+
+    @Test void oneDamagedTaiwanNumberHoldsBothAddressesAndHongKongUntilApprovedRecheck() {
+        jdbc.update("UPDATE toilet SET jibun_address='모의동 13'");
+        translations.synchronizeKoreanSource(1);
+        provider.badAddressLocale = "zh-tw";
+        assertEquals(REVIEW, runDue());
+        assertEquals(5, provider.calls.size());
+        var tw = translations.resolve(1, "zh-tw").text();
+        assertEquals("測試公共廁所", tw.name());
+        assertNull(tw.roadAddress());
+        assertNull(tw.jibunAddress());
+        assertEquals("NO_RESULT", tw.addressStatus());
+        assertEquals(FacilityTranslationQueue.REJECTED_ADDRESS, tw.addressSource());
+        assertTrue(translations.resolve(1, "zh-hk").fallbackToKorean());
+        assertTrue(new ToiletSitemapService(jdbc).entries(0,"zh-tw").isEmpty());
+        assertEquals(0, count("SELECT COUNT(*) FROM facility_translation_reference WHERE locale='zh-tw'"));
+        assertFalse(queue.ready(true));
+        provider.badAddressLocale = null;
+        provider.calls.clear();
+        clearInvocations(budget);
+        jdbc.update("UPDATE facility_translation_queue SET state='WAITING' WHERE state='REVIEW'");
+        assertEquals(DONE, runDue());
+        assertEquals(List.of("ko-zh-tw"), provider.calls);
+        verify(budget).reserve(List.of("모의로 12", "모의동 13"));
+        verifyNoMoreInteractions(budget);
+        var updated = translations.resolve(1, "zh-tw").text();
+        assertEquals(tw.name(), updated.name());
+        assertEquals("測試路 12", updated.roadAddress());
+        assertEquals("測試路 13", updated.jibunAddress());
+        assertEquals("測試公眾洗手間", translations.resolve(1, "zh-hk").text().name());
+    }
+
+    @Test void damagedPivotAddressDoesNotCauseAnAutomaticRetryWhenAnotherLanguageHitsItsLimit() {
+        provider.badAddressLocale = "ja";
+        when(budget.reserve(anyList())).thenReturn(true, true, false);
+        assertEquals(REVIEW, runDue());
+        assertEquals(List.of("address", "ko-en", "en-ja"), provider.calls);
+        var row = translations.resolve(1, "ja").text();
+        assertEquals("テスト", row.name());
+        assertEquals("NO_RESULT", row.addressStatus());
+        assertFalse(queue.ready(true));
+        assertEquals(1, count("SELECT COUNT(*) FROM facility_translation_queue WHERE state='REVIEW'"));
+    }
+
+    @Test void unsafeAddressOrNameNeverCreatesAPartialTranslation() {
+        provider.badAddressLocale = "zh-tw";
+        provider.badAddress = "<b>測試路 99</b>";
+        assertEquals(REVIEW, runDue());
+        assertTrue(translations.resolve(1, "zh-tw").fallbackToKorean());
+        provider.badAddress = "測試路 99";
+        for (String name : List.of("Name", "測試 11", "남은 한글")) {
+            provider.invalid = name;
+            jdbc.update("UPDATE facility_translation_queue SET state='WAITING' WHERE state='REVIEW'");
+            assertEquals(REVIEW, runDue());
+            assertTrue(translations.resolve(1, "zh-tw").fallbackToKorean());
+            assertTrue(translations.resolve(1, "zh-hk").fallbackToKorean());
+        }
     }
 
     @Test void changedDuringFirstCallCannotPublishOrLoseNewestEvent() {

@@ -9,6 +9,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionTemplate;
 
 final class FacilityTranslationQueue {
@@ -24,6 +25,20 @@ final class FacilityTranslationQueue {
     private final ToiletTranslationRepository repository;
     private final ToiletTranslationService translations;
     private final FacilityTranslationSettings settings;
+    private final TransactionTemplate independent;
+    // UTC and Pacific months must agree for the character ledger to open. The
+    // monthly baseline never changes the lifetime counter or replenishes a UTC day.
+    private static final String CALL_WINDOW = """
+            WHERE id=1 AND budget_day<=UTC_DATE()
+              AND (budget_day<UTC_DATE() OR day_calls<LEAST(?,1200))
+              AND EXISTS (
+                  SELECT 1 FROM translation_month_control m
+                   WHERE m.budget_month=DATE_FORMAT(UTC_DATE(),'%Y-%m')
+                     AND m.approved_at<=UTC_TIMESTAMP(6)
+                     AND m.call_limit BETWEEN 1 AND 3000
+                     AND total_calls>=m.call_start
+                     AND total_calls<m.call_start+LEAST(m.call_limit,?))
+            """;
     private final FacilityTranslationReferences references;
 
     FacilityTranslationQueue(JdbcTemplate jdbc, TransactionTemplate tx, ToiletTranslationRepository repository,
@@ -33,6 +48,9 @@ final class FacilityTranslationQueue {
         this.repository = repository;
         this.translations = translations;
         this.settings = settings;
+        this.independent = new TransactionTemplate(tx.getTransactionManager());
+        independent.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        independent.setTimeout(4);
         this.references = new FacilityTranslationReferences(jdbc, repository);
     }
 
@@ -45,8 +63,12 @@ final class FacilityTranslationQueue {
                 SELECT EXISTS(SELECT 1 FROM facility_translation_queue
                                WHERE state IN ('READY','WAITING') AND due_at<=UTC_TIMESTAMP(6))
                    AND EXISTS(SELECT 1 FROM facility_translation_usage
-                               WHERE id=1 AND total_calls<? AND (budget_day<>UTC_DATE() OR day_calls<?))
-                """, Boolean.class, settings.totalCalls(), settings.dailyCalls());
+                """ + CALL_WINDOW + ")", Boolean.class, settings.dailyCalls(), settings.totalCalls());
+    }
+
+    boolean callsRemaining() {
+        return Boolean.TRUE.equals(jdbc.queryForObject("SELECT EXISTS(SELECT 1 FROM facility_translation_usage "
+                + CALL_WINDOW + ")", Boolean.class, settings.dailyCalls(), settings.totalCalls()));
     }
 
     boolean installed() {
@@ -118,13 +140,12 @@ final class FacilityTranslationQueue {
 
     void reserve(Source source, java.util.function.BooleanSupplier reserveCharacters) {
         verify(source, false);
-        // The UTC day's counter and the cumulative ceiling are shared by all API instances.
-        if (jdbc.update("""
+        // Commit before external I/O, even if the caller rolls its own transaction back.
+        if (!Boolean.TRUE.equals(independent.execute(status -> jdbc.update("""
                 UPDATE facility_translation_usage
                    SET day_calls=IF(budget_day=UTC_DATE(),day_calls+1,1),budget_day=UTC_DATE(),
                        total_calls=total_calls+1
-                 WHERE id=1 AND total_calls<? AND (budget_day<>UTC_DATE() OR day_calls<?)
-                """, settings.totalCalls(), settings.dailyCalls()) != 1) throw new LimitReached();
+                """ + CALL_WINDOW, settings.dailyCalls(), settings.totalCalls()) == 1))) throw new LimitReached();
         if (!reserveCharacters.getAsBoolean()) throw new LimitReached();
         // Either shared budget row might have been locked while visibility or the source changed.
         verify(source, false);
@@ -160,6 +181,8 @@ final class FacilityTranslationQueue {
         });
     }
 
+    static final String REJECTED_ADDRESS = "NMT_ADDRESS_NUMBER_MISMATCH";
+
     // Only our own name-only machine rows are eligible, never an existing address or a reviewed name.
     static boolean missingAddress(Text row) {
         if (!row.current() || row.manualOverride() || row.reviewedAt() != null
@@ -168,7 +191,9 @@ final class FacilityTranslationQueue {
                 || row.roadAddress() != null || row.jibunAddress() != null) return false;
         return switch (row.locale()) {
             case "en" -> "GOOGLE_NMT_KO".equals(row.source()) && "MOIS_JUSO_NO_RESULT".equals(row.addressSource());
-            case "ja", "zh-cn" -> "GOOGLE_NMT_EN_PIVOT".equals(row.source()) && "UNAVAILABLE".equals(row.addressSource());
+            case "ja", "zh-cn" -> "GOOGLE_NMT_EN_PIVOT".equals(row.source())
+                    && ("UNAVAILABLE".equals(row.addressSource()) || REJECTED_ADDRESS.equals(row.addressSource()));
+            case "zh-tw" -> "GOOGLE_NMT_KO".equals(row.source()) && REJECTED_ADDRESS.equals(row.addressSource());
             default -> false;
         };
     }
@@ -183,9 +208,12 @@ final class FacilityTranslationQueue {
         if (!missingAddress(row) || !row.name().equals(input.name()) || !row.source().equals(input.source())
                 || !row.sourceHash().equals(input.expectedSourceHash())
                 || (input.roadAddress() == null && input.jibunAddress() == null)) return false;
-        return row.locale().equals("en")
-                ? pivot == null && "MOIS_JUSO_ORIGINAL".equals(input.addressSource())
-                : officialPivot(pivot) && "GOOGLE_NMT_EN_PIVOT".equals(input.addressSource());
+        return switch (row.locale()) {
+            case "en" -> pivot == null && "MOIS_JUSO_ORIGINAL".equals(input.addressSource());
+            case "zh-tw" -> pivot == null && "GOOGLE_NMT_KO".equals(input.addressSource());
+            case "ja", "zh-cn" -> officialPivot(pivot) && "GOOGLE_NMT_EN_PIVOT".equals(input.addressSource());
+            default -> false;
+        };
     }
 
     void finish(Job job, Outcome outcome) {

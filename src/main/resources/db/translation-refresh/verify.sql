@@ -24,3 +24,6 @@ FROM facility_translation_usage WHERE id = 1;
 -- budget_day is the last reserved Pacific day. NULL means usage has not been verified.
 SELECT budget_month, allocation, reserved, budget_day, day_reserved
 FROM translation_nmt_allowance ORDER BY budget_month DESC LIMIT 2;
+
+SELECT budget_month, call_start, call_limit, character_limit, approved_at
+FROM translation_month_control ORDER BY budget_month DESC LIMIT 2;
