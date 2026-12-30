@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Even an old bundle may contain a live Google client. Do not extract it or read its keys.
+echo 'Google 번역 차단. 공용 무료 한도를 확인할 수 없습니다. 기존 결과는 translation_pilot.py audit-results로 점검하세요.' >&2
+exit 1
+
 remote_dir="${1:?remote work directory is required}"
 expected_count="${2:-1000}"
 

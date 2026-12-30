@@ -3,8 +3,8 @@
 
 Run only on the production database host. Source text and the resumable SQLite
 ledger stay in a mode-0700 local directory; workflow artifacts contain counts.
-Existing translations are never replaced. Every Google request is reserved in a
-durable cost ledger before it is sent, including retries and uncertain failures.
+Existing translations are never replaced. The historical SQLite cost ledger is
+not the shared free allowance. Only cached values are available to the CLI.
 """
 import argparse
 import collections
@@ -20,11 +20,10 @@ import sqlite3
 import subprocess
 import sys
 import time
+from types import SimpleNamespace
 import unicodedata
 import urllib.error
-import urllib.request
 
-ENDPOINT = "https://translation.googleapis.com/language/translate/v2"
 TARGETS = {"zh-tw": ("zh-TW", "GOOGLE_NMT_KO"), "zh-hk": ("zh-HK", "GOOGLE_LLM_KO")}
 SOURCE_HASH = "SHA2(CONCAT(COALESCE(TRIM(t.name),''),CHAR(31),COALESCE(TRIM(t.road_address),''),CHAR(31),COALESCE(TRIM(t.jibun_address),'')),256)"
 LANG = "CROSS JOIN (SELECT 'zh-tw' locale UNION ALL SELECT 'zh-hk') lang"
@@ -88,7 +87,7 @@ def plan(rows):
 class Ledger:
     def __init__(self, path, read_only=False):
         self.path = path
-        self.db = (sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=60)
+        self.db = (sqlite3.connect(f"{Path(path).resolve().as_uri()}?mode=ro", uri=True, timeout=60)
                    if read_only else sqlite3.connect(path, timeout=60))
         if not read_only:
             self.db.execute("CREATE TABLE IF NOT EXISTS translations (locale TEXT, source TEXT, translated TEXT NOT NULL, PRIMARY KEY(locale,source))")
@@ -259,15 +258,17 @@ def safe_google_error(error):
         return "unspecified"
 
 
-def translate(ledger, key, project, locale, source, cap_micro, opener=urllib.request.urlopen,
+def translate(ledger, key, project, locale, source, cap_micro, opener=None,
               sleeper=time.sleep, text_format="text", use_llm=False):
+    # Keep offline ledger simulations, but never construct an HTTP request or
+    # reserve against the historical ledger for a blocked NMT/LLM cache miss.
+    if opener is None:
+        raise RuntimeError("Google translation blocked: no shared free allowance in this script")
     target, _ = TARGETS[locale]
     model = (f"projects/{project}/locations/us-central1/models/general/translation-llm"
              if locale == "zh-hk" or use_llm else "nmt")
     payload = {"q": source, "source": "ko", "target": target, "format": text_format, "model": model}
-    request = urllib.request.Request(ENDPOINT, data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-                                     headers={"Content-Type": "application/json; charset=utf-8",
-                                              "X-Goog-Api-Key": key}, method="POST")
+    request = SimpleNamespace(data=json.dumps(payload, ensure_ascii=False).encode("utf-8"))
     for attempt in range(5):
         reservation = ledger.reserve(locale, sum(map(len, source)), cap_micro, use_llm=use_llm)
         try:
@@ -622,9 +623,9 @@ def run(args):
     with (work / "run.lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         ledger = Ledger(work / "ledger.sqlite")
-        key = db.env.get("GOOGLE_TRANSLATION_API_KEY", "")
-        if not key or not re.fullmatch(r"[a-z0-9-]+", args.project):
-            raise RuntimeError("Google Translation configuration unavailable")
+        key = None  # Legacy helper signatures accept a key. Never read one from the host.
+        if not re.fullmatch(r"[a-z0-9-]+", args.project):
+            raise RuntimeError("Invalid project name")
         if args.stage == "repair-pilot":
             report.update(quality_repair_pilot(rows, ledger, key, args.project,
                                                args.max_usd * 1_000_000))

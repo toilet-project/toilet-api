@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Even an old bundle may contain a live Google client. Do not extract it or read its keys.
+echo 'Google 번역 차단. 공용 무료 한도를 확인할 수 없습니다. 원문 점검은 collect-translation-full-source.sh plan을 사용하세요.' >&2
+exit 1
+
 remote_dir="${1:?remote work directory is required}"
 max_rows="${2:-100000}"
 max_google_chars="${3:-650000}"

@@ -1,4 +1,4 @@
-name: Translation pilot provider run
+name: Translation pilot provider run (offline validation only)
 
 on:
   workflow_dispatch:
@@ -8,8 +8,8 @@ on:
         required: true
         default: "1000"
       confirmation:
-        description: Type TRANSLATE_1000 to allow external provider calls
-        required: true
+        description: Legacy input ignored. Google translation is disabled.
+        required: false
 
 permissions:
   contents: read
@@ -19,27 +19,34 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  translate:
+  validate:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
 
-      - name: Validate explicit approval and offline tooling
+      - name: Validate offline tooling
         shell: bash
         env:
           EXPECTED_COUNT: ${{ inputs.expected_count }}
-          CONFIRMATION: ${{ inputs.confirmation }}
         run: |
           set -euo pipefail
-          test "$CONFIRMATION" = 'TRANSLATE_1000'
           [[ "$EXPECTED_COUNT" =~ ^[0-9]+$ ]]
           test "$EXPECTED_COUNT" -ge 1
           test "$EXPECTED_COUNT" -le 1000
           bash -n scripts/collect-translation-pilot-source.sh
           bash -n scripts/run-translation-pilot-remote.sh
-          python3 -B -m unittest scripts/test_translation_pilot.py
+          python3 -B -m unittest scripts/test_translation_pilot.py scripts/test_translation_offline.py
+          echo "::notice::공용 무료 한도를 확인하지 못하는 Google 번역은 중단했습니다. 로컬 검증만 수행했습니다."
 
+  translate:
+    # This provider job cannot reserve from translation_nmt_allowance.
+    if: ${{ false }}
+    needs: validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
       - name: Prepare pinned Tunnel SSH transport
         shell: bash
         run: |
