@@ -91,7 +91,7 @@ final class FacilityTranslationRefresh {
             if (previous.isPresent()) {
                 Text row = previous.get();
                 // A reviewed translation is never overwritten, even when its source is outdated.
-                if (row.manualOverride() || (row.current() && !fill)) {
+                if (row.manualOverride() || row.reviewedAt() != null || (row.current() && !fill)) {
                     if (!row.current() || !present(row.name()) || !hasAddress(row)) {
                         if (row.manualOverride() || row.reviewedAt() != null) review.record("MANUAL_CONFLICT");
                         else review.record(locale, !present(row.name()) ? "NAME" : "ADDR", Issue.EMPTY);
@@ -105,7 +105,9 @@ final class FacilityTranslationRefresh {
             // Never dispatch zh-HK to a separately billed model or copy another facility's derived row.
             if (locale.equals("zh-hk")) {
                 Text tw = queue.current(source, "zh-tw").orElse(null);
-                Optional<TranslationInput> hk = hongKong(source, tw, reusable, review);
+                boolean alias = tw != null && latinAlias(tw.name()) && !keepName(source.job(), reusable)
+                        && queue.acceptsAlias(source, tw, false);
+                Optional<TranslationInput> hk = hongKong(source, tw, reusable, review, alias);
                 if (hk.isPresent()) queue.save(source, hk.get(), previous, tw);
                 continue;
             }
@@ -126,6 +128,13 @@ final class FacilityTranslationRefresh {
                 continue;
             }
             if (!fill && queue.reuse(source, locale, previous, pivot)) continue;
+            if (fill && locale.equals("en") && source.plan().requiresConfirmation()
+                    && (FacilityNameGuard.verified("ko", "en", source.korean().name(), reusable.name()) == null
+                    || !acceptable(source.korean().name(), reusable.name(), 255))) {
+                review.record("EN_NAME_LOCAL");
+                continue;
+            }
+            if (fill && locale.equals("en") && queue.reuseRoad(source, reusable)) continue;
             if (!allowCalls) {
                 waiting = true;
                 continue;
@@ -133,7 +142,22 @@ final class FacilityTranslationRefresh {
             boolean keepName = fill || keepName(source.job(), reusable);
             TranslationInput result;
             try {
-                result = locale.equals("en") ? english(source, reusable, keepName, review)
+                // New names at a known building can also use the verified road. Finish any
+                // name translation before acquiring reference locks, and never translate it twice.
+                String candidateName = null;
+                if (locale.equals("en") && !fill && source.plan().requiresConfirmation()
+                        && !keepAddress(source.job(), reusable)) {
+                    candidateName = keepName ? reusable.name() : translate(source, "ko", "en",
+                            List.of(source.korean().name()), true, review).values().getFirst();
+                    if (!acceptable(source.korean().name(), candidateName, 255)
+                            || FacilityNameGuard.verified("ko", "en", source.korean().name(), candidateName) == null) {
+                        review.record("EN_NAME_LOCAL");
+                        continue;
+                    }
+                    if (queue.reuseRoad(source, previous, candidateName,
+                            keepName ? reusable.source() : "GOOGLE_NMT_KO")) continue;
+                }
+                result = locale.equals("en") ? english(source, reusable, keepName, candidateName, review)
                         : localized(source, locale, pivot == null ? source.korean() : pivot, reusable, keepName, review);
                 if (fill && !present(result.roadAddress()) && !present(result.jibunAddress())) {
                     review.record(locale, "ADDR", Issue.EMPTY);
@@ -170,12 +194,16 @@ final class FacilityTranslationRefresh {
     }
 
     static Optional<TranslationInput> hongKong(Source source, Text tw, Text old) {
-        return hongKong(source, tw, old, new Review());
+        return hongKong(source, tw, old, new Review(), false);
     }
 
-    private static Optional<TranslationInput> hongKong(Source source, Text tw, Text old, Review review) {
+    static boolean latinAlias(String name) {
+        return present(name) && !HAN.matcher(name).find();
+    }
+
+    private static Optional<TranslationInput> hongKong(Source source, Text tw, Text old, Review review, boolean alias) {
         Text ko = source.korean();
-        if (tw == null || !tw.current() || tw.manualOverride() || !"zh-tw".equals(tw.locale())
+        if (tw == null || !tw.current() || tw.manualOverride() || tw.reviewedAt() != null || !"zh-tw".equals(tw.locale())
                 || ko.toiletId() != tw.toiletId() || !ko.sourceHash().equals(tw.sourceHash())
                 || !"MACHINE_TRANSLATED".equals(tw.status()) || !"TRANSLATED".equals(tw.addressStatus())
                 || !"GOOGLE_NMT_KO".equals(tw.source()) || !"GOOGLE_NMT_KO".equals(tw.addressSource())
@@ -190,7 +218,7 @@ final class FacilityTranslationRefresh {
         String road = keepAddress ? old.roadAddress() : hongKongSpelling(tw.roadAddress());
         String jibun = keepAddress ? old.jibunAddress() : hongKongSpelling(tw.jibunAddress());
         Issue nameIssue = issue(ko.name(), name, 255);
-        if (nameIssue == null && !HAN.matcher(name).find()) nameIssue = Issue.SCRIPT;
+        if (nameIssue == null && latinAlias(name) && !(alias && name.equals(tw.name()))) nameIssue = Issue.SCRIPT;
         if (nameIssue == null && ko.name().contains("화장실") && !name.contains("洗手間") && !name.contains("廁"))
             nameIssue = Issue.LOCAL;
         if (nameIssue != null) {
@@ -207,7 +235,7 @@ final class FacilityTranslationRefresh {
                 keepName ? old.source() : HONG_KONG_SOURCE, keepAddress ? old.addressSource() : HONG_KONG_SOURCE));
     }
 
-    private static Issue chineseAddressIssue(String original, String translated) {
+    static Issue chineseAddressIssue(String original, String translated) {
         if (!present(original)) return present(translated) ? Issue.LOCAL : null;
         Issue invalid = issue(original, translated, 500);
         if (invalid != null) return invalid;
@@ -229,32 +257,35 @@ final class FacilityTranslationRefresh {
                 .replace('戶', '户').replace('裡', '裏').replace('啟', '啓').replace('悅', '悦');
     }
 
-    private TranslationInput english(Source source, Text old, boolean keepName, Review review) {
+    private TranslationInput english(Source source, Text old, boolean keepName, String candidateName, Review review) {
         Text ko = source.korean();
         boolean keepAddress = keepAddress(source.job(), old);
         String road = keepAddress ? old.roadAddress() : null;
         String jibun = keepAddress ? old.jibunAddress() : null;
         if (!keepAddress) {
             AddressLookup result;
-            if (!present(ko.roadAddress()) || FacilityTranslationProvider.sameParcel(
-                    ko.roadAddress(), ko.jibunAddress())) {
-                result = officialAddress(source, ko.jibunAddress(), false);
+            FacilityAddressPlan plan = source.plan();
+            if (plan.blocked()) {
+                result = AddressLookup.failure(AddressIssue.DETAIL);
+            } else if (!present(plan.road()) || FacilityTranslationProvider.sameParcel(plan.road(), plan.jibun())) {
+                result = officialAddress(source, plan.jibun(), false, null);
                 jibun = result.value();
-            } else if (FacilityTranslationProvider.hasLocationDetail(ko.roadAddress())) {
+            } else if (FacilityTranslationProvider.hasLocationDetail(plan.road())) {
                 result = AddressLookup.failure(AddressIssue.DETAIL);
             } else {
-                result = officialAddress(source, ko.roadAddress(), true);
+                result = officialAddress(source, plan.road(), true, plan.requiresConfirmation() ? plan : null);
                 road = result.value();
-                if (road == null && result.issue() != AddressIssue.DETAIL && present(ko.jibunAddress())
-                        && !FacilityTranslationProvider.undergroundRoad(ko.roadAddress())) {
-                    AddressLookup parcel = officialAddress(source, ko.jibunAddress(), false);
+                if (road == null && result.issue() != AddressIssue.DETAIL && present(plan.jibun())
+                        && !plan.requiresConfirmation() && !FacilityTranslationProvider.undergroundRoad(plan.road())) {
+                    AddressLookup parcel = officialAddress(source, plan.jibun(), false, null);
                     jibun = parcel.value();
                     if (jibun == null && result.issue() == AddressIssue.EMPTY) result = parcel;
                 }
             }
             if (road == null && jibun == null) review.record("EN_ADDR_" + result.issue().name());
         }
-        String name = keepName ? old.name() : translate(source, "ko", "en", List.of(ko.name()), true, review).values().getFirst();
+        String name = keepName ? old.name() : candidateName != null ? candidateName
+                : translate(source, "ko", "en", List.of(ko.name()), true, review).values().getFirst();
         return new TranslationInput(ko.toiletId(), "en", name, road, jibun, ko.sourceHash(),
                 keepName ? old.source() : "GOOGLE_NMT_KO", keepAddress ? old.addressSource()
                 : road != null || jibun != null ? "MOIS_JUSO_ORIGINAL" : "MOIS_JUSO_NO_RESULT");
@@ -269,10 +300,10 @@ final class FacilityTranslationRefresh {
                 && "TRANSLATED".equals(old.addressStatus());
     }
 
-    private AddressLookup officialAddress(Source source, String address, boolean road) {
+    private AddressLookup officialAddress(Source source, String address, boolean road, FacilityAddressPlan plan) {
         if (!present(address)) return AddressLookup.failure(AddressIssue.UNKNOWN);
         queue.reserve(source);
-        var result = provider.lookupAddress(address, road);
+        var result = plan == null ? provider.lookupAddress(address, road) : provider.lookupAddress(plan);
         if (result.value() == null) return result;
         Issue invalid = issue(address, result.value(), 500);
         if (invalid == null) return result;
@@ -314,7 +345,7 @@ final class FacilityTranslationRefresh {
         queue.reserve(source, () -> budget.reserve(fields));
         List<String> translated;
         try {
-            translated = provider.translate(from, target, fields);
+            translated = new ArrayList<>(provider.translate(from, target, fields));
         } catch (FacilityTranslationProvider.InvalidOutput invalid) {
             String field = invalid.index < 0 ? "OUTPUT" : hasName && invalid.index == 0 ? "NAME" : "ADDR";
             review.record(target, field, invalid.issue);
@@ -327,6 +358,14 @@ final class FacilityTranslationRefresh {
         boolean addressRejected = false;
         for (int i = 0; i < fields.size(); i++) {
             boolean name = hasName && i == 0;
+            if (name) {
+                String checked = FacilityNameGuard.verified(from, target, fields.get(i), translated.get(i));
+                if (checked == null) {
+                    review.record(target, "NAME", Issue.LOCAL);
+                    throw new InvalidText();
+                }
+                translated.set(i, checked);
+            }
             Issue issue = issue(fields.get(i), translated.get(i), name ? 255 : 500);
             if (issue == null) continue;
             review.record(target, name ? "NAME" : "ADDR", issue);

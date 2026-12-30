@@ -60,6 +60,22 @@ class FacilityTranslationProviderTest {
         assertEquals(List.of("A & B", "B's"), provider.translate(source, locale, List.of("A", "B")));
     }
 
+    @Test void shortenedRoadMustAlsoConfirmTheExactDistrictAndLot() {
+        var plan = FacilityAddressPlan.of("청소년센터", "가상시 예시로 24, 청소년센터 (예시동)",
+                "가상시 예시동 53-1 청소년센터");
+        String result = """
+                {"korAddr":"가상시 예시로 24 (예시동)","roadAddr":"24 Yesi-ro, Gasang-si",
+                 "mtYn":"0","lnbrMnnm":"53","lnbrSlno":"1","buldMnnm":"24","buldSlno":"0"}
+                """;
+        for (String row : List.of(result, result.replace("예시동","다른동"), result.replace("53","35"),
+                result.replace("24 Yesi","25 Yesi"))) {
+            server.expect(requestTo(JUSO)).andExpect(content().formData(addressForm("가상시 예시로 24")))
+                    .andRespond(withSuccess(jusoResponse(1, row), MediaType.APPLICATION_JSON));
+        }
+        assertEquals("24 Yesi-ro, Gasang-si", provider.lookupAddress(plan).value());
+        for (int i=0; i<3; i++) assertNull(provider.lookupAddress(plan).value());
+    }
+
     @Test void noPaidModelForHongKong() {
         assertThrows(IllegalArgumentException.class, () -> provider.translate("ko", "zh-hk", List.of("가상")));
     }

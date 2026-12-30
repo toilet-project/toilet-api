@@ -40,8 +40,15 @@ class FacilityTranslationQueueMySqlTest {
                     name VARCHAR(255), road_address VARCHAR(500), jibun_address VARCHAR(500),
                     latitude DECIMAL(10,7), longitude DECIMAL(10,7),
                     open_time VARCHAR(50),
+                    region_revision BIGINT NOT NULL DEFAULT 1,
                     visibility_status VARCHAR(24) NOT NULL DEFAULT 'VISIBLE',
                     visibility_version BIGINT NOT NULL DEFAULT 0
+                )
+                """);
+        jdbc.execute("""
+                CREATE TABLE toilet_region_assignment (
+                    toilet_id BIGINT PRIMARY KEY, sigungu_code VARCHAR(10), status VARCHAR(24),
+                    source_revision BIGINT, assessment_id BIGINT
                 )
                 """);
         jdbc.execute("""

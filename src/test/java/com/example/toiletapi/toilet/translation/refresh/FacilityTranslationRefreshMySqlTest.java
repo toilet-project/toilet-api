@@ -104,6 +104,71 @@ class FacilityTranslationRefreshMySqlTest {
         return result;
     }
 
+    @Test void agreementBetweenThreeCurrentNamesRepairsOnlyHongKongWithNoAllocation() {
+        jdbc.update("UPDATE toilet SET name='예리1'");
+        translations.synchronizeKoreanSource(1);
+        jdbc.update("DELETE FROM translation_month_control");
+        String hash = jdbc.queryForObject("SELECT source_hash FROM toilet_translation WHERE locale='ko'", String.class);
+        for (String lang : List.of("en","ja","zh-cn","zh-tw")) {
+            String method = lang.equals("en") || lang.equals("zh-tw") ? "GOOGLE_NMT_KO" : "GOOGLE_NMT_EN_PIVOT";
+            assertTrue(translations.saveMachineTranslation(new TranslationInput(
+                    1, lang, lang.equals("ja") ? "イェリ1" : "Yeri1", lang.equals("en") ? "12 Example" : "測試路 12",
+                    null, hash, method, lang.equals("en") ? "MOIS_JUSO_ORIGINAL" : method)));
+        }
+        assertFalse(queue.ready(true));
+        assertEquals(DONE, runLocal());
+        assertEquals(1, count("SELECT COUNT(*) FROM toilet_translation WHERE locale='zh-hk' AND name='Yeri1' AND version=1"));
+        assertEquals(0, count("SELECT total_calls FROM facility_translation_usage"));
+        assertEquals(0, count("SELECT COUNT(*) FROM facility_translation_queue"));
+    }
+
+    @Test void abbreviatedRoadRequiresCurrentAgreementAtClaimAndCommit() {
+        jdbc.update("UPDATE toilet SET latitude=35,longitude=127,road_address='예시로 지하 56 (예시동)'");
+        translations.synchronizeKoreanSource(1);
+        jdbc.execute("ALTER TABLE toilet_region_assignment ADD source_hash VARCHAR(64),"
+                + " ADD evaluated_latitude DECIMAL(10,7),ADD evaluated_longitude DECIMAL(10,7)");
+        jdbc.execute("CREATE TABLE toilet_region_assessment_history (assessment_id BIGINT PRIMARY KEY,toilet_id BIGINT,"
+                + " source_hash VARCHAR(64),status VARCHAR(24),reason VARCHAR(80),result_json JSON)");
+        jdbc.update("INSERT INTO toilet_region_assignment VALUES(1,'1','VERIFIED',1,2,'hash',35,127)");
+        String key = """
+                {"roadAddress":"가상시 동구 예시로 지하 56","jibunAddress":"가상시 동구 예시동 12-3",
+                 "totalCount":1,"roadSidoName":"가상시","roadSigunguName":"동구"}
+                """;
+        jdbc.update("""
+                INSERT INTO toilet_region_assessment_history VALUES(2,1,'hash','VERIFIED','STRUCTURED_ADDRESS_CORROBORATED',?)
+                """, """
+                {"evidence":{"reverseAddress":%s,"addresses":[{"lookup":%s}]}}
+                """.formatted(key, key));
+        jdbc.update("UPDATE facility_translation_queue SET due_at=UTC_TIMESTAMP(6)");
+        var job = queue.claim(false).orElseThrow();
+        var source = queue.source(job).orElseThrow();
+        assertEquals("가상시 동구 예시로 지하56", source.plan().road());
+        assertEquals("가상시 동구 예시동 12-3", source.plan().jibun());
+        jdbc.update("UPDATE toilet_region_assessment_history SET result_json=JSON_SET(result_json,"
+                + "'$.evidence.reverseAddress.jibunAddress','가상시 동구 예시동 22-3')");
+        assertTrue(queue.source(job).orElseThrow().plan().blocked());
+        assertThrows(FacilityTranslationQueue.Superseded.class, () -> queue.reserve(source));
+        assertEquals(0, count("SELECT total_calls FROM facility_translation_usage"));
+    }
+
+    @Test void shortProvinceStillRequiresNearbyVerifiedDistrictAndOfficialLookup() {
+        jdbc.update("UPDATE toilet SET latitude=36.4,longitude=127.4,road_address=NULL,jibun_address='대전 서구 둔산동 12'");
+        translations.synchronizeKoreanSource(1);
+        jdbc.execute("ALTER TABLE toilet_region_assignment ADD evaluated_latitude DECIMAL(10,7),"
+                + " ADD evaluated_longitude DECIMAL(10,7)");
+        jdbc.update("UPDATE facility_translation_queue SET due_at=UTC_TIMESTAMP(6)");
+        var job = queue.claim(false).orElseThrow();
+        assertTrue(queue.source(job).orElseThrow().plan().blocked());
+        jdbc.update("INSERT INTO toilet(toilet_id,name,latitude,longitude,jibun_address)"
+                + " VALUES(2,'둘째',36.401,127.401,'대전광역시 서구 둔산동 99')");
+        jdbc.update("INSERT INTO toilet_region_assignment VALUES(2,'123','VERIFIED',1,3,36.401,127.401)");
+        var source = queue.source(job).orElseThrow();
+        assertEquals("대전광역시 서구 둔산동 12", source.plan().jibun());
+        jdbc.update("UPDATE toilet SET latitude=36.9 WHERE toilet_id=1");
+        assertThrows(FacilityTranslationQueue.Superseded.class, () -> queue.reserve(source));
+        assertEquals(0, count("SELECT total_calls FROM facility_translation_usage"));
+    }
+
     @Test void unmatchedJobsWaitWithoutSpinningAndResumeOnlyWithExternalPermission() {
         assertEquals(WAITING, runLocal());
         assertFalse(queue.ready(false));
