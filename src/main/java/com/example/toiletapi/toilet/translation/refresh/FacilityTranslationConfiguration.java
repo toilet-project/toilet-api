@@ -66,7 +66,20 @@ class FacilityTranslationConfiguration {
             return;
         }
         // Keep slow translation calls off Spring's shared cache and notification scheduler.
+        if (externalEnabled) executor.execute(() -> recover(0));
         executor.scheduleWithFixedDelay(this::poll, 5, 5, TimeUnit.SECONDS);
+    }
+
+    private void recover(int attempt) {
+        try {
+            if (!queue.installed()) throw new IllegalStateException();
+            int count = queue.recoverAddresses();
+            if (count > 0) log.info("Facility address backfills scheduled: {}", count);
+        } catch (RuntimeException failed) {
+            log.warn("Address recovery postponed ({})", failed.getClass().getSimpleName());
+            if (attempt < 2 && !executor.isShutdown())
+                executor.schedule(() -> recover(attempt + 1), 1, TimeUnit.MINUTES);
+        }
     }
 
     void poll() {

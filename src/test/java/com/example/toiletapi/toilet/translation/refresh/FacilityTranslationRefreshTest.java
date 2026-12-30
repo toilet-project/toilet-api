@@ -104,6 +104,9 @@ class FacilityTranslationRefreshTest {
             when(provider.translate("ko", "zh-tw", fields)).thenReturn(response);
             var worker = new FacilityTranslationRefresh(queue, provider, budget);
             assertEquals(FacilityTranslationQueue.Outcome.REVIEW, worker.runOne(true).orElseThrow());
+            String reason = response.size() != fields.size() ? "TW_OUTPUT_FIELD_COUNT"
+                    : response.getFirst().equals("公廁 6") ? "TW_NAME_NUMBERS" : "TW_ADDR_NUMBERS";
+            verify(queue).finish(source.job(), FacilityTranslationQueue.Outcome.REVIEW, reason);
             verify(provider).translate("ko", "zh-tw", fields);
             verifyNoMoreInteractions(provider);
             if (response.equals(safeNameOnly)) {
@@ -114,6 +117,92 @@ class FacilityTranslationRefreshTest {
                 verify(queue, never()).save(any(), any(), any(), any());
             }
             verify(queue, never()).save(any(), any(), any(), any(), anyBoolean());
+        }
+    }
+
+    @Test void aFailedRoadLookupDoesNotDiscardDetailedLocationOrReplaceExistingNames() {
+        for (String road : List.of("가상시 예시로 12 지하 2층", "가상시 예시로 12 후문", "가상시 예시로 지하12")) {
+            var job = source(false, false).job();
+            var ko = new Text(1, "ko", "예시", road, "가상시 예시동 3", HASH, "SOURCE",
+                    "SOURCE", "SOURCE", "SOURCE", false, 1, null, null, true);
+            var source = new Source(job, ko, 0);
+            var queue = mock(FacilityTranslationQueue.class);
+            var provider = mock(FacilityTranslationProvider.class);
+            var budget = mock(TranslationCharacterBudget.class);
+            when(queue.claim(true)).thenReturn(Optional.of(job));
+            when(queue.source(job)).thenReturn(Optional.of(source));
+            for (String language : List.of("en", "ja", "zh-cn")) {
+                boolean en = language.equals("en");
+                var row = new Text(1, language, "Name", null, null, HASH, "MACHINE_TRANSLATED",
+                        en ? NMT : "GOOGLE_NMT_EN_PIVOT", "NO_RESULT", en ? "MOIS_JUSO_NO_RESULT" : "UNAVAILABLE",
+                        false, 1, null, null, true);
+                when(queue.current(source, language)).thenReturn(Optional.of(row));
+            }
+            for (String language : List.of("zh-tw", "zh-hk")) {
+                var row = new Text(1, language, "測試", "測試路 12", null, HASH, "MACHINE_TRANSLATED",
+                        NMT, "TRANSLATED", NMT, false, 1, null, null, true);
+                when(queue.current(source, language)).thenReturn(Optional.of(row));
+            }
+            boolean basement = road.endsWith("지하12");
+            if (basement) when(provider.lookupAddress(road, true)).thenReturn(
+                    FacilityTranslationProvider.AddressLookup.failure(FacilityTranslationProvider.AddressIssue.NUMBER));
+            var worker = new FacilityTranslationRefresh(queue, provider, budget);
+            assertEquals(FacilityTranslationQueue.Outcome.REVIEW, worker.runOne(true).orElseThrow());
+            verify(queue).finish(job, FacilityTranslationQueue.Outcome.REVIEW,
+                    basement ? "EN_ADDR_NUMBER" : "EN_ADDR_DETAIL");
+            if (basement) {
+                verify(queue).reserve(source);
+                verify(provider).lookupAddress(road, true);
+            } else verify(queue, never()).reserve(source);
+            verifyNoMoreInteractions(provider);
+            verifyNoInteractions(budget);
+            verify(queue, never()).save(any(), any(), any(), any());
+            verify(queue, never()).save(any(), any(), any(), any(), anyBoolean());
+        }
+    }
+
+    @Test void anEmptyRoadAllowsRecheckOnlyWhenNoIndependentDefectExists() {
+        for (String expected : List.of("EN_ADDR_EMPTY", "EN_ADDR_AMBIGUOUS", "EN_ADDR_UNKNOWN",
+                "TW_NAME_UNSAFE", "MANUAL_CONFLICT")) {
+            var source = source(false, false);
+            var queue = mock(FacilityTranslationQueue.class);
+            var provider = mock(FacilityTranslationProvider.class);
+            var budget = mock(TranslationCharacterBudget.class);
+            when(queue.claim(true)).thenReturn(Optional.of(source.job()));
+            when(queue.source(source.job())).thenReturn(Optional.of(source));
+            var en = new Text(1, "en", "Name", null, null, HASH, "MACHINE_TRANSLATED", NMT, "NO_RESULT",
+                    "MOIS_JUSO_NO_RESULT", false, 1, null, null, true);
+            when(queue.current(source, "en")).thenReturn(Optional.of(en));
+            when(provider.lookupAddress(source.korean().roadAddress(), true)).thenReturn(
+                    FacilityTranslationProvider.AddressLookup.failure(FacilityTranslationProvider.AddressIssue.EMPTY));
+            var parcelIssue = switch (expected) {
+                case "EN_ADDR_AMBIGUOUS" -> FacilityTranslationProvider.AddressIssue.AMBIGUOUS;
+                case "EN_ADDR_UNKNOWN" -> FacilityTranslationProvider.AddressIssue.UNKNOWN;
+                default -> FacilityTranslationProvider.AddressIssue.EMPTY;
+            };
+            when(provider.lookupAddress(source.korean().jibunAddress(), false)).thenReturn(
+                    FacilityTranslationProvider.AddressLookup.failure(parcelIssue));
+            // JA can receive only the English name. CN already has one but cannot fill its address.
+            when(provider.translate("en", "ja", List.of("Name"))).thenReturn(List.of("名前"));
+            var cn = new Text(1, "zh-cn", "名稱", null, null, HASH, "MACHINE_TRANSLATED",
+                    "GOOGLE_NMT_EN_PIVOT", "NO_RESULT", "UNAVAILABLE", false, 1, null, null, true);
+            when(queue.current(source, "zh-cn")).thenReturn(Optional.of(cn));
+            if (expected.equals("TW_NAME_UNSAFE")) {
+                when(provider.translate(eq("ko"), eq("zh-tw"), anyList()))
+                        .thenReturn(List.of("<bad>", "測試街 3 12-34", "測試洞 8"));
+            } else {
+                when(queue.current(source, "zh-tw")).thenReturn(Optional.of(taiwan("公廁", "測試3街 12-34", NMT)));
+            }
+            if (expected.equals("MANUAL_CONFLICT")) {
+                var hk = new Text(1, "zh-hk", "公廁", null, null, HASH, "REVIEWED",
+                        "MANUAL", "NO_RESULT", "MANUAL", true, 1, null, LocalDateTime.now(), true);
+                when(queue.current(source, "zh-hk")).thenReturn(Optional.of(hk));
+            }
+            var worker = new FacilityTranslationRefresh(queue, provider, budget);
+            assertEquals(FacilityTranslationQueue.Outcome.REVIEW, worker.runOne(true).orElseThrow());
+            verify(queue).finish(source.job(), FacilityTranslationQueue.Outcome.REVIEW, expected);
+            verify(provider).translate("en", "ja", List.of("Name"));
+            verify(provider, never()).translate(eq("en"), eq("zh-cn"), anyList());
         }
     }
 

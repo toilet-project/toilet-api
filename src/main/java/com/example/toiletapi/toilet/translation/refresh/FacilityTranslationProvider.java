@@ -66,6 +66,18 @@ class FacilityTranslationProvider {
         return RestClient.builder().requestFactory(factory).build();
     }
 
+    // Do not keep response text, addresses, request headers or nested provider exceptions.
+    static final class InvalidOutput extends IllegalStateException {
+        final int index;
+        final FacilityTranslationRefresh.Issue issue;
+
+        InvalidOutput(int index, FacilityTranslationRefresh.Issue issue) {
+            super("Translation output rejected");
+            this.index = index;
+            this.issue = issue;
+        }
+    }
+
     List<String> translate(String from, String to, List<String> values) {
         if (!("ko".equals(from) || "en".equals(from)) || values.isEmpty() || values.size() > 100
                 || values.stream().anyMatch(value -> value == null || value.isBlank()))
@@ -81,24 +93,38 @@ class FacilityTranslationProvider {
                     "q", values, "format", "text", "model", "nmt"));
             JsonNode rows = send(client.post().uri(GOOGLE).header("X-Goog-Api-Key", settings.googleKey())
                     .contentType(MediaType.APPLICATION_JSON).body(body)).path("data").path("translations");
-            if (!rows.isArray() || rows.size() != values.size()) throw new IllegalStateException();
+            if (!rows.isArray() || rows.size() != values.size())
+                throw new InvalidOutput(-1, FacilityTranslationRefresh.Issue.FIELD_COUNT);
             List<String> translated = new ArrayList<>(rows.size());
             for (JsonNode row : rows) {
                 String text = row.path("translatedText").textValue();
-                if (text == null) throw new IllegalStateException();
+                if (text == null) throw new InvalidOutput(translated.size(), FacilityTranslationRefresh.Issue.UNKNOWN);
                 String decoded = HtmlUtils.htmlUnescape(text).strip();
-                if (decoded.isBlank()) throw new IllegalStateException();
+                if (decoded.isBlank()) throw new InvalidOutput(translated.size(), FacilityTranslationRefresh.Issue.EMPTY);
                 translated.add(decoded);
             }
             return List.copyOf(translated);
+        } catch (InvalidOutput invalid) {
+            throw invalid;
         } catch (Exception failure) {
             // HTTP exceptions can carry the entire response, including echoed source text.
             throw new IllegalStateException("Translation provider unavailable");
         }
     }
 
+    enum AddressIssue { EMPTY, AMBIGUOUS, MISMATCH, NUMBER, DETAIL, UNKNOWN }
+
+    record AddressLookup(String value, AddressIssue issue) {
+        static AddressLookup failure(AddressIssue issue) { return new AddressLookup(null, issue); }
+        static AddressLookup found(String address) { return new AddressLookup(address, null); }
+    }
+
     Optional<String> englishAddress(String korean, boolean road) {
-        if (korean == null || korean.isBlank()) return Optional.empty();
+        return Optional.ofNullable(lookupAddress(korean, road).value());
+    }
+
+    AddressLookup lookupAddress(String korean, boolean road) {
+        if (korean == null || korean.isBlank()) return AddressLookup.failure(AddressIssue.UNKNOWN);
         String source = searchAddress(korean, road);
         try {
             // Send both the key and the address in the body, never in the request URL.
@@ -110,30 +136,47 @@ class FacilityTranslationProvider {
             JsonNode common = results.path("common");
             if (!"0".equals(common.path("errorCode").asText())) throw new IllegalStateException();
             JsonNode candidates = results.path("juso");
-            if (!candidates.isArray() || candidates.isEmpty() || candidates.size() > 10
+            if (road && hasLocationDetail(source)) return AddressLookup.failure(AddressIssue.DETAIL);
+            if (!candidates.isArray()) return AddressLookup.failure(AddressIssue.UNKNOWN);
+            if (candidates.isEmpty() && "0".equals(common.path("totalCount").asText()))
+                return AddressLookup.failure(AddressIssue.EMPTY);
+            if (candidates.size() > 10
                     || !Integer.toString(candidates.size()).equals(common.path("totalCount").asText())
                     || (!road && candidates.size() != 1))
-                return Optional.empty();
+                return AddressLookup.failure(AddressIssue.AMBIGUOUS);
             // Count matching Korean addresses before inspecting their translations. A duplicate
             // remains ambiguous even if only one of the rows has a usable English address.
             JsonNode match = null;
+            AddressIssue failure = AddressIssue.MISMATCH;
             for (JsonNode candidate : candidates) {
                 String koreanAddress = candidate.path("korAddr").textValue();
-                if (koreanAddress == null || koreanAddress.isBlank()) return Optional.empty();
+                if (koreanAddress == null || koreanAddress.isBlank())
+                    return AddressLookup.failure(AddressIssue.UNKNOWN);
                 String official = searchAddress(koreanAddress, road);
-                boolean matches = road ? source.equals(official) || hasBuildingNote(source, official)
-                        : matchesParcel(source, official, candidate);
-                if (!matches) continue;
+                if (road) {
+                    if (!source.equals(official) && !hasBuildingNote(source, official)) {
+                        var expected = ROAD_PREFIX.matcher(source);
+                        var actual = ROAD_PREFIX.matcher(official);
+                        if (expected.find() && actual.find() && expected.group(1).equals(actual.group(1))
+                                && !expected.group().equals(actual.group())) failure = AddressIssue.NUMBER;
+                        continue;
+                    }
+                } else {
+                    AddressIssue reason = parcelIssue(source, official, candidate);
+                    if (reason != null) return AddressLookup.failure(reason);
+                }
                 if (match != null || (candidates.size() > 1 && !FULL_ROAD.matcher(official).matches()))
-                    return Optional.empty();
+                    return AddressLookup.failure(AddressIssue.AMBIGUOUS);
                 match = candidate;
             }
-            if (match == null) return Optional.empty();
+            if (match == null) return AddressLookup.failure(failure);
             String translated = match.path(road ? "roadAddr" : "jibunAddr").textValue();
-            if (!FacilityTranslationRefresh.acceptable(korean, translated, 500))
-                return Optional.empty();
-            if (road && !matchesBuildingNumber(match, translated.strip())) return Optional.empty();
-            return Optional.of(translated.strip());
+            var invalid = FacilityTranslationRefresh.issue(korean, translated, 500);
+            if (invalid != null) return AddressLookup.failure(invalid == FacilityTranslationRefresh.Issue.NUMBERS
+                    ? AddressIssue.NUMBER : AddressIssue.UNKNOWN);
+            if (road && !matchesBuildingNumber(match, translated.strip()))
+                return AddressLookup.failure(AddressIssue.NUMBER);
+            return AddressLookup.found(translated.strip());
         } catch (Exception failure) {
             throw new IllegalStateException("Address provider unavailable");
         }
@@ -141,22 +184,47 @@ class FacilityTranslationProvider {
 
     // Correct spacing only inside a parsed address. Keep suffixes in the query and preserve
     // every number so a unit or another parcel cannot disappear during candidate selection.
-    private static String searchAddress(String address, boolean road) {
+    static String searchAddress(String address, boolean road) {
         String text = normalize(address);
         if (road) return ROAD_PREFIX.matcher(text).replaceFirst("$1 $2$3");
         var parcel = PARCEL.matcher(text);
         return parcel.matches() ? parcel.replaceFirst("$1$2 $3$4") : text;
     }
 
+    // Selection only. A matching parcel does not authorize dropping a more specific road location.
+    static boolean supportsRecovery(String road, String jibun) {
+        if (jibun != null && PARCEL.matcher(normalize(jibun)).matches()) return true;
+        if (road == null) return false;
+        String source = normalize(road);
+        var prefix = ROAD_PREFIX.matcher(source);
+        if (!prefix.find() || hasLocationDetail(source)) return false;
+        return prefix.group(2) != null || !source.equals(searchAddress(source, true))
+                || COMBINED_NOTE.matcher(source.substring(prefix.end())).matches();
+    }
+
+    static boolean hasLocationDetail(String road) {
+        if (road == null || road.isBlank()) return false;
+        String source = searchAddress(road, true);
+        var prefix = ROAD_PREFIX.matcher(source);
+        if (!prefix.find()) return LOCATION_DETAIL.matcher(source).find();
+        return prefix.end() != source.length() && !hasBuildingNote(source, prefix.group());
+    }
+
+    static boolean undergroundRoad(String road) {
+        if (road == null) return false;
+        var prefix = ROAD_PREFIX.matcher(normalize(road));
+        return prefix.find() && prefix.group(2) != null;
+    }
+
     private static boolean matchesBuildingNumber(JsonNode match, String translated) {
-        var address = FULL_ROAD.matcher(searchAddress(match.path("korAddr").asText(), true));
-        if (!address.matches()) return true;
-        boolean basement = address.group(1) != null;
+        var address = ROAD_PREFIX.matcher(searchAddress(match.path("korAddr").asText(), true));
+        if (!address.find()) return true;
+        boolean basement = address.group(2) != null;
         if (match.has("udrtYn") && !match.path("udrtYn").asText().equals(basement ? "1" : "0")) return false;
         if (basement && !match.has("udrtYn")) return false;
         if ((match.has("buldMnnm") || match.has("buldSlno"))
-                && !matchesNumber(match, "buld", address.group(2))) return false;
-        return translated.matches((basement ? "B ?" : "") + address.group(2) + "[ ,].+");
+                && !matchesNumber(match, "buld", address.group(3))) return false;
+        return translated.matches((basement ? "B ?" : "") + address.group(3) + "[ ,].+");
     }
 
     private static boolean matchesNumber(JsonNode candidate, String prefix, String number) {
@@ -165,24 +233,25 @@ class FacilityTranslationProvider {
                 && candidate.path(prefix + "Slno").asText().equals(parts.length == 2 ? parts[1] : "0");
     }
 
-    private static boolean matchesParcel(String source, String official, JsonNode candidate) {
+    private static AddressIssue parcelIssue(String source, String official, JsonNode candidate) {
         var parcel = PARCEL.matcher(source);
-        if (!parcel.matches()) return source.equals(official) && source.matches("[가-힣0-9]+[동리가] " + NUMBER);
+        if (!parcel.matches()) return source.equals(official) && source.matches("[가-힣0-9]+[동리가] " + NUMBER)
+                ? null : AddressIssue.MISMATCH;
         // korAddr normally describes a road. A street and lot number alone never identify
         // the legal neighbourhood. Require the full Korean locality, including the ri.
         if (!source.equals(official)) {
             var location = KOREAN_ROAD_LOCALITY.matcher(official);
             if (!location.matches() || !location.group(1).equals(parcel.group(1))
-                    || !location.group(2).equals(parcel.group(2))) return false;
+                    || !location.group(2).equals(parcel.group(2))) return AddressIssue.MISMATCH;
         }
         boolean mountain = parcel.group(3) != null;
         var english = PARCEL_START.matcher(candidate.path("jibunAddr").asText().strip());
         String locality = candidate.path(parcel.group(2).endsWith("리") ? "liNm" : "emdNm").asText();
-        return candidate.path("mtYn").asText().equals(mountain ? "1" : "0")
-                && matchesNumber(candidate, "lnbr", parcel.group(4))
-                && english.find() && (english.group(1) != null) == mountain
-                && english.group(2).equals(parcel.group(4))
-                && !locality.isBlank() && english.group(3).equals(locality);
+        if (!candidate.path("mtYn").asText().equals(mountain ? "1" : "0")
+                || !matchesNumber(candidate, "lnbr", parcel.group(4))
+                || !english.find() || (english.group(1) != null) != mountain
+                || !english.group(2).equals(parcel.group(4))) return AddressIssue.NUMBER;
+        return !locality.isBlank() && english.group(3).equals(locality) ? null : AddressIssue.MISMATCH;
     }
 
     private static boolean hasBuildingNote(String source, String official) {

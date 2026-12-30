@@ -216,7 +216,57 @@ final class FacilityTranslationQueue {
         };
     }
 
+    // Only old backfills used the generic REVIEW code. A later decision, even
+    // an unclassified one, never re-enters this rule on a worker restart.
+    int recoverAddresses() {
+        var candidates = jdbc.query("""
+                SELECT toilet_id, token, attempts FROM facility_translation_queue
+                 WHERE state='REVIEW' AND last_error='REVIEW' AND is_backfill=TRUE
+                   AND previous_hash IS NULL AND NOT name_unchanged AND NOT address_unchanged
+                   AND attempts BETWEEN 1 AND 2 ORDER BY toilet_id
+                """, (rs,n) -> new Job(rs.getLong(1), rs.getString(2), rs.getInt(3), null, false, false));
+        int recovered = 0;
+        for (Job job : candidates) {
+            try {
+                var target = source(job).orElse(null);
+                if (target == null || !FacilityTranslationProvider.supportsRecovery(
+                        target.korean().roadAddress(), target.korean().jibunAddress())) continue;
+                recovered += tx.execute(status -> recoverAddress(target));
+            } catch (Superseded stale) {
+                // The source changed. The normal trigger owns the replacement job.
+            }
+        }
+        return recovered;
+    }
+
+    private int recoverAddress(Source source) {
+        verify(source, true);
+        Job job = source.job();
+        for (String locale : java.util.List.of("en", "ja", "zh-cn", "zh-tw", "zh-hk")) {
+            Text row = repository.find(job.id(), locale, true).orElse(null);
+            if (row == null || !row.current() || row.manualOverride() || row.reviewedAt() != null
+                    || !row.sourceHash().equals(source.korean().sourceHash())
+                    || !"MACHINE_TRANSLATED".equals(row.status()) || row.name() == null || row.name().isBlank())
+                return 0;
+            if (locale.equals("zh-tw") || locale.equals("zh-hk")) {
+                if (!"TRANSLATED".equals(row.addressStatus())
+                        || (row.roadAddress() == null && row.jibunAddress() == null)) return 0;
+            } else if (!missingAddress(row) || REJECTED_ADDRESS.equals(row.addressSource())) return 0;
+        }
+        return jdbc.update("""
+                UPDATE facility_translation_queue
+                   SET state='WAITING', token=?, last_error='AUTO_ADDR_V2', due_at=UTC_TIMESTAMP(6)
+                 WHERE toilet_id=? AND token=? AND state='REVIEW' AND last_error='REVIEW'
+                   AND is_backfill=TRUE AND previous_hash IS NULL AND NOT name_unchanged
+                   AND NOT address_unchanged AND attempts=?
+                """, UUID.randomUUID().toString(), job.id(), job.token(), job.attempts());
+    }
+
     void finish(Job job, Outcome outcome) {
+        finish(job, outcome, null);
+    }
+
+    void finish(Job job, Outcome outcome, String detailCode) {
         if (outcome == Outcome.DONE) {
             jdbc.update("DELETE FROM facility_translation_queue WHERE toilet_id=? AND token=?",
                     job.id(), job.token());
@@ -236,12 +286,27 @@ final class FacilityTranslationQueue {
                     """, outcome.name(), job.id(), job.token());
             return;
         }
+        String reason = outcome.name();
+        if (outcome == Outcome.REVIEW) {
+            reason = detailCode != null && detailCode.matches("[A-Z]+_[A-Z_]{1,25}")
+                    && detailCode.length() <= 32 ? detailCode : "REVIEW_UNKNOWN";
+            // Official data may lag a new facility. Give a zero-result lookup
+            // exactly one later opportunity, never an ambiguous/unsafe match.
+            if (job.attempts() == 0 && reason.equals("EN_ADDR_EMPTY")) {
+                jdbc.update("""
+                        UPDATE facility_translation_queue SET state='WAITING', attempts=attempts+1,
+                               due_at=UTC_TIMESTAMP(6)+INTERVAL 7 DAY, last_error=?
+                         WHERE toilet_id=? AND token=? AND attempts=0
+                        """, reason, job.id(), job.token());
+                return;
+            }
+        }
         boolean stop = outcome == Outcome.REVIEW || job.attempts() >= 4;
         int delay = switch (job.attempts()) { case 0 -> 60; case 1 -> 300; case 2 -> 1800; default -> 7200; };
         jdbc.update("""
                 UPDATE facility_translation_queue SET state=?, attempts=attempts+1,
                        due_at=TIMESTAMPADD(SECOND,?,UTC_TIMESTAMP(6)), last_error=?
                  WHERE toilet_id=? AND token=?
-                """, stop ? "REVIEW" : "READY", delay, outcome.name(), job.id(), job.token());
+                """, stop ? "REVIEW" : "READY", delay, reason, job.id(), job.token());
     }
 }

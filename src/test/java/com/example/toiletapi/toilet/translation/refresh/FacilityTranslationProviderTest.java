@@ -185,6 +185,40 @@ class FacilityTranslationProviderTest {
     private static final String PARCEL_SOURCE = "가상도 예시군 예시읍 솔리 산 5-7번지";
 
     @Test
+    void recoverySelectionUsesNewlySupportedFormsAndKeepsSeparateLocationChecks() {
+        assertFalse(FacilityTranslationProvider.supportsRecovery(null, null));
+        assertFalse(FacilityTranslationProvider.supportsRecovery(SOURCE, "가상동 123"));
+        assertFalse(FacilityTranslationProvider.supportsRecovery(SOURCE + " (예시동)", null));
+        assertTrue(FacilityTranslationProvider.supportsRecovery(null, PARCEL_SOURCE));
+        for (String road : List.of("가상시 예시3길12-4", "가상시 예시3길 지하 12-4",
+                SOURCE + " (예시동, 공원센터)")) {
+            assertTrue(FacilityTranslationProvider.supportsRecovery(road, null), road);
+            assertFalse(FacilityTranslationProvider.hasLocationDetail(road), road);
+        }
+        for (String suffix : List.of(" 101호", " 안내소 입구", " (예시동, 센터 후문)", " 2층", " A동")) {
+            String road = "가상시 예시3길12-4" + suffix;
+            assertTrue(FacilityTranslationProvider.hasLocationDetail(road), road);
+            assertFalse(FacilityTranslationProvider.supportsRecovery(road, null), road);
+            assertTrue(FacilityTranslationProvider.supportsRecovery(road, PARCEL_SOURCE), road);
+        }
+    }
+
+    @Test
+    void distinguishesNoCandidatesAmbiguityLocationNumberAndMalformedOfficialResponses() {
+        var responses = List.of(jusoResponse(0, ""), jusoResponse(2, ROAD + "," + ROAD),
+                jusoResponse(1, ROAD.replace("가상시", "다른시")), jusoResponse(1, ROAD.replace("12-4,", "13,")),
+                jusoResponse(1, ROAD.replace("roadAddr", "missing")), jusoResponse(1, ROAD),
+                jusoResponse(1, ROAD), jusoResponse(1, PARCEL.replace("5-7", "7-5")));
+        for (String json : responses)
+            server.expect(requestTo(JUSO)).andRespond(withSuccess(json, MediaType.APPLICATION_JSON));
+        for (String code : List.of("EMPTY", "AMBIGUOUS", "MISMATCH", "NUMBER", "UNKNOWN"))
+            assertEquals(code, provider.lookupAddress(SOURCE, true).issue().name());
+        assertEquals("DETAIL", provider.lookupAddress(SOURCE + " 2층", true).issue().name());
+        assertEquals("NUMBER", provider.lookupAddress("가상시 예시3길 지하12-4", true).issue().name());
+        assertEquals("NUMBER", provider.lookupAddress(PARCEL_SOURCE, false).issue().name());
+    }
+
+    @Test
     void acceptsOnlyTheRequestedParcelWhenOfficialKoreanLocalityAndLandNumbersAgree() {
         server.expect(requestTo(JUSO))
                 .andExpect(content().formData(addressForm("가상도 예시군 예시읍 솔리 산5-7")))
@@ -242,6 +276,19 @@ class FacilityTranslationProviderTest {
     void rejectsUnusableGoogleResults(String json) {
         server.expect(requestTo(GOOGLE)).andRespond(withSuccess(json, MediaType.APPLICATION_JSON));
         assertThrows(IllegalStateException.class, () -> provider.translate("ko", "en", List.of("가상")));
+    }
+
+    @Test
+    void qualityErrorsCarryOnlyTheFieldIndexAndReason() {
+        server.expect(requestTo(GOOGLE)).andRespond(withSuccess("""
+            {"data":{"translations":[{"translatedText":"Name"},{"translatedText":" "}]}}
+            """, MediaType.APPLICATION_JSON));
+        var failure = assertThrows(FacilityTranslationProvider.InvalidOutput.class,
+                () -> provider.translate("ko", "zh-tw", List.of("이름", "주소")));
+        assertEquals(1, failure.index);
+        assertEquals(FacilityTranslationRefresh.Issue.EMPTY, failure.issue);
+        assertEquals("Translation output rejected", failure.getMessage());
+        assertNull(failure.getCause());
     }
 
     @Test
