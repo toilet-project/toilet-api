@@ -16,7 +16,7 @@ import org.springframework.stereotype.Repository;
 
 @Repository
 public class ToiletTranslationRepository {
-    private static final String SOURCE_HASH_SQL = """
+    public static final String SOURCE_HASH_SQL = """
             SHA2(CONCAT(COALESCE(TRIM(t.name), ''), CHAR(31),
                         COALESCE(TRIM(t.road_address), ''), CHAR(31),
                         COALESCE(TRIM(t.jibun_address), '')), 256)
@@ -208,7 +208,7 @@ public class ToiletTranslationRepository {
     }
 
     private static String addressSource(TranslationInput input) {
-        return "ko".equals(input.locale()) ? "SOURCE" : input.source();
+        return "ko".equals(input.locale()) ? "SOURCE" : input.addressSource();
     }
 
     private static boolean hasText(String value) {

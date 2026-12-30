@@ -1,0 +1,381 @@
+package com.example.toiletapi.toilet.translation.refresh;
+
+import static com.example.toiletapi.toilet.translation.refresh.FacilityTranslationQueue.Outcome.*;
+import static org.junit.jupiter.api.Assertions.*;
+
+import com.example.toiletapi.toilet.translation.ToiletTranslationModels.TranslationInput;
+import com.example.toiletapi.toilet.translation.ToiletTranslationRepository;
+import com.example.toiletapi.toilet.translation.ToiletTranslationService;
+import com.example.toiletapi.toilet.translation.TranslationCharacterBudget;
+import static org.mockito.Mockito.*;
+import com.example.toiletapi.toilet.service.ToiletSitemapService;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Optional;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
+import org.springframework.transaction.support.TransactionTemplate;
+
+@EnabledIfEnvironmentVariable(named = "ACCOUNT_RETENTION_MYSQL_MARKER", matches = "[a-f0-9]{10}")
+class FacilityTranslationRefreshMySqlTest {
+    private JdbcTemplate jdbc;
+    private FacilityTranslationRefresh worker;
+    private FacilityTranslationQueue queue;
+    private ToiletTranslationService translations;
+    private final Stub provider = new Stub();
+    private final TranslationCharacterBudget budget = mock(TranslationCharacterBudget.class);
+
+    private static final class Stub extends FacilityTranslationProvider {
+        final List<String> calls = new ArrayList<>();
+        String failLocale;
+        String invalid;
+        Runnable onEnglish = () -> {};
+        boolean official = true;
+        Stub() { super(null, null, null); }
+        @Override Optional<String> englishAddress(String korean, boolean road) {
+            assertFalse(TransactionSynchronizationManager.isActualTransactionActive());
+            calls.add("address");
+            return official ? Optional.of("Example " + korean.split(" ")[1]) : Optional.empty();
+        }
+        @Override List<String> translate(String from, String to, List<String> values) {
+            assertFalse(TransactionSynchronizationManager.isActualTransactionActive());
+            calls.add(from + "-" + to);
+            if (to.equals(failLocale)) throw new IllegalStateException();
+            if (to.equals("en")) onEnglish.run();
+            var result = new ArrayList<String>();
+            for (String field : values) {
+                if (field.endsWith("12") || field.endsWith("13"))
+                    result.add((to.equals("zh-tw") ? "測試路 " : "Address ") + field.substring(field.length() - 2));
+                else if (to.equals("zh-tw")) result.add(invalid == null ? "測試公共廁所" : invalid);
+                else result.add("Name " + to);
+            }
+            return result;
+        }
+    }
+
+    @BeforeEach void setup() {
+        var db = FacilityTranslationQueueMySqlTest.setupDatabase();
+        jdbc = new JdbcTemplate(db);
+        var repository = new ToiletTranslationRepository(new NamedParameterJdbcTemplate(db));
+        translations = new ToiletTranslationService(repository);
+        queue = new FacilityTranslationQueue(jdbc, new TransactionTemplate(new DataSourceTransactionManager(db)),
+                repository, translations, new FacilityTranslationSettings("test", "test", 100, 200));
+        when(budget.reserve(anyList())).thenReturn(true);
+        worker = new FacilityTranslationRefresh(queue, provider, budget);
+        jdbc.update("INSERT INTO toilet (toilet_id,name,road_address) VALUES(1,'테스트 시설','모의로 12')");
+        translations.synchronizeKoreanSource(1);
+    }
+
+    private FacilityTranslationQueue.Outcome runDue() {
+        jdbc.update("UPDATE facility_translation_queue SET due_at=UTC_TIMESTAMP(6)-INTERVAL 1 SECOND");
+        assertTrue(queue.ready(true));
+        return worker.runOne(true).orElseThrow();
+    }
+
+    private int count(String sql) { return jdbc.queryForObject(sql, Integer.class); }
+
+    private void duplicate() {
+        jdbc.update("INSERT INTO toilet (toilet_id,name,road_address) VALUES(2,'테스트 시설','모의로 12')");
+        translations.synchronizeKoreanSource(2);
+        provider.calls.clear();
+        clearInvocations(budget);
+    }
+
+    private FacilityTranslationQueue.Outcome runLocal() {
+        jdbc.update("UPDATE facility_translation_queue SET due_at=UTC_TIMESTAMP(6)-INTERVAL 1 SECOND");
+        assertTrue(queue.ready(false));
+        var result = worker.runOne(false).orElseThrow();
+        assertTrue(provider.calls.isEmpty());
+        verifyNoInteractions(budget);
+        return result;
+    }
+
+    @Test void unmatchedJobsWaitWithoutSpinningAndResumeOnlyWithExternalPermission() {
+        assertEquals(WAITING, runLocal());
+        assertFalse(queue.ready(false));
+        assertTrue(queue.ready(true));
+        assertTrue(worker.runOne(false).isEmpty());
+        assertTrue(new FacilityTranslationRefresh(queue, null, budget).runOne(true).isEmpty());
+        assertEquals(0, count("SELECT attempts FROM facility_translation_queue"));
+        assertEquals(0, count("SELECT total_calls FROM facility_translation_usage"));
+        assertEquals(DONE, worker.runOne(true).orElseThrow());
+        assertEquals(5, provider.calls.size());
+    }
+
+    @Test void exactMatchReusesFourLocalesAndDerivesHongKongAtZeroBudgetWithoutCopyChains() {
+        assertEquals(DONE, runDue());
+        duplicate();
+        jdbc.update("UPDATE facility_translation_usage SET total_calls=200");
+        assertFalse(queue.ready(true));
+        assertEquals(DONE, runLocal());
+        assertEquals(5, translations.currentTranslations(List.of(2L)).get(2L).size());
+        assertEquals(5, count("SELECT revision FROM web_cache_invalidation WHERE toilet_id=2"));
+        assertEquals(4, count("SELECT COUNT(*) FROM facility_translation_reference"));
+        assertEquals(200, count("SELECT total_calls FROM facility_translation_usage"));
+    }
+
+    @Test void priorRowsWithoutVerifiedOriginAreNotReused() {
+        assertEquals(DONE, runDue());
+        jdbc.update("DELETE FROM facility_translation_reference");
+        duplicate();
+        assertEquals(WAITING, runLocal());
+        assertEquals(0, count("SELECT COUNT(*) FROM toilet_translation WHERE toilet_id=2 AND locale<>'ko'"));
+    }
+
+    @Test void evenWithExternalPermissionExactReferencesTakePriorityOverNewCalls() {
+        assertEquals(DONE, runDue());
+        duplicate();
+        assertEquals(DONE, runDue());
+        assertTrue(provider.calls.isEmpty());
+        verifyNoInteractions(budget);
+        assertEquals(5, count("SELECT total_calls FROM facility_translation_usage"));
+    }
+
+    @Test void differentAddressOrAnUnverifiedPivotCannotSupplyTranslations() {
+        assertEquals(DONE, runDue());
+        duplicate();
+        jdbc.update("UPDATE toilet SET road_address='모의로 13' WHERE toilet_id=2");
+        translations.synchronizeKoreanSource(2);
+        assertEquals(WAITING, runLocal());
+        assertTrue(translations.currentTranslations(List.of(2L)).isEmpty());
+        jdbc.update("UPDATE toilet SET road_address='모의로 12' WHERE toilet_id=2");
+        translations.synchronizeKoreanSource(2);
+        jdbc.update("DELETE FROM facility_translation_reference WHERE locale='en'");
+        var hash = translations.resolve(2, "ko").text().sourceHash();
+        translations.saveMachineTranslation(new TranslationInput(2,"en","Name en","Example 12",null,hash,"LEGACY"));
+        assertEquals(WAITING, runLocal());
+        assertTrue(translations.resolve(2, "ja").fallbackToKorean());
+        assertTrue(translations.resolve(2, "zh-cn").fallbackToKorean());
+        assertFalse(translations.resolve(2, "zh-tw").fallbackToKorean());
+    }
+
+    @Test void visibilityAndRawSourceAreCheckedAgainAndNewEditsWakeWaitingJobs() {
+        assertEquals(DONE, runDue());
+        duplicate();
+        jdbc.update("UPDATE toilet SET visibility_status='HIDDEN_TEMPORARY' WHERE toilet_id=1");
+        assertEquals(WAITING, runLocal());
+        jdbc.update("UPDATE toilet SET visibility_status='VISIBLE', name='다른 이름' WHERE toilet_id=1");
+        jdbc.update("UPDATE toilet SET name='둘째' WHERE toilet_id=2");
+        translations.synchronizeKoreanSource(2);
+        jdbc.update("UPDATE toilet SET name='테스트 시설' WHERE toilet_id=2");
+        translations.synchronizeKoreanSource(2);
+        jdbc.update("UPDATE facility_translation_queue SET state='REVIEW' WHERE toilet_id=1");
+        assertEquals(WAITING, runLocal());
+        assertTrue(translations.currentTranslations(List.of(2L)).isEmpty());
+    }
+
+    @Test void reviewedReferenceAndDependentPivotsAreNotCopied() {
+        assertEquals(DONE, runDue());
+        var hash = translations.resolve(1, "ko").text().sourceHash();
+        translations.saveReviewedTranslation(new TranslationInput(1,"en","Manual","Road 12",null,hash,"MANUAL"));
+        duplicate();
+        assertEquals(WAITING, runLocal());
+        assertEquals(java.util.Set.of("zh-tw","zh-hk"), translations.currentTranslations(List.of(2L)).get(2L).keySet());
+    }
+
+    @Test void changedDestinationEnglishBlocksPivotReuseAndManualValueIsPreserved() {
+        assertEquals(DONE, runDue());
+        duplicate();
+        var hash = translations.resolve(2, "ko").text().sourceHash();
+        translations.saveReviewedTranslation(new TranslationInput(2,"en","Manual","Road 12",null,hash,"MANUAL"));
+        assertEquals(WAITING, runLocal());
+        assertEquals("Manual", translations.resolve(2, "en").text().name());
+        assertTrue(translations.resolve(2, "ja").fallbackToKorean());
+        assertTrue(translations.resolve(2, "zh-cn").fallbackToKorean());
+    }
+
+    @Test void noTranslationAfterCharacterAllowanceIsExhausted() {
+        when(budget.reserve(anyList())).thenReturn(false);
+        assertEquals(LIMIT, runDue());
+        assertEquals(List.of("address"), provider.calls);
+        assertEquals(0, count("SELECT attempts FROM facility_translation_queue"));
+        assertEquals(0, count("SELECT COUNT(*) FROM toilet_translation WHERE locale<>'ko'"));
+    }
+
+    @Test void visibilityChangeDuringCharacterReservationPreventsDispatch() {
+        when(budget.reserve(anyList())).thenAnswer(invocation -> {
+            jdbc.update("UPDATE toilet SET visibility_status='HIDDEN_TEMPORARY',visibility_version=1");
+            return true;
+        });
+        assertEquals(RETRY, runDue());
+        assertEquals(List.of("address"), provider.calls);
+        assertEquals(0, count("SELECT COUNT(*) FROM toilet_translation WHERE locale<>'ko'"));
+    }
+
+    @Test void fiveLocalesAreRefreshedWithFourNmtCallsAndOnlyOncePerRevision() {
+        assertEquals(DONE, runDue());
+        assertEquals(List.of("address", "ko-en", "en-ja", "en-zh-cn", "ko-zh-tw"), provider.calls);
+        assertEquals(5, translations.currentTranslations(List.of(1L)).get(1L).size());
+        assertEquals(5, count("SELECT revision FROM web_cache_invalidation"));
+        assertEquals("MOIS_JUSO_ORIGINAL", translations.resolve(1, "en").text().addressSource());
+        assertEquals("GOOGLE_NMT_EN_PIVOT", translations.resolve(1, "ja").text().source());
+        var hk = translations.resolve(1, "zh-hk");
+        assertFalse(hk.fallbackToKorean());
+        assertEquals("測試公眾洗手間", hk.text().name());
+        assertEquals("LOCAL_HK_FROM_TW_V1", hk.text().source());
+        assertEquals("LOCAL_HK_FROM_TW_V1", hk.text().addressSource());
+        verify(budget, times(4)).reserve(anyList());
+        assertEquals(0, count("SELECT COUNT(*) FROM facility_translation_queue"));
+        assertFalse(queue.ready(true));
+        jdbc.update("UPDATE toilet SET open_time='상시'");
+        translations.synchronizeKoreanSource(1);
+        assertTrue(worker.runOne(true).isEmpty());
+        jdbc.update("UPDATE toilet SET name='수정 시설'");
+        translations.synchronizeKoreanSource(1);
+        assertTrue(translations.resolve(1, "ja").fallbackToKorean());
+        assertEquals(DONE, runDue());
+        assertEquals(5, count("SELECT COUNT(*) FROM toilet_translation WHERE version=2 AND locale<>'ko'"));
+        assertEquals(9, count("SELECT total_calls FROM facility_translation_usage"));
+        assertEquals(1, provider.calls.stream().filter("address"::equals).count());
+        var sitemap = new ToiletSitemapService(jdbc);
+        for (String lang : List.of("en","ja","zh-cn","zh-tw","zh-hk"))
+            assertEquals(1, sitemap.entries(0,lang).size());
+        provider.calls.clear();
+        jdbc.update("UPDATE toilet SET road_address='모의로 13'");
+        translations.synchronizeKoreanSource(1);
+        assertTrue(sitemap.entries(0,"en").isEmpty());
+        assertEquals(DONE, runDue());
+        assertEquals(List.of("address","en-ja","en-zh-cn","ko-zh-tw"), provider.calls);
+        assertEquals(5, count("SELECT COUNT(*) FROM toilet_translation WHERE locale<>'ko' AND road_address LIKE '%13'"));
+        assertEquals("測試公眾洗手間", translations.resolve(1, "zh-hk").text().name());
+    }
+
+    @Test void providerFailureFollowedByBudgetExhaustionStillCountsAsFailure() {
+        provider.failLocale = "en";
+        for (int i = 1; i <= 5; i++) {
+            jdbc.update("UPDATE facility_translation_usage SET day_calls=98, budget_day=UTC_DATE()");
+            assertEquals(RETRY, runDue());
+            assertEquals(i, count("SELECT attempts FROM facility_translation_queue"));
+        }
+        assertEquals(1, count("SELECT COUNT(*) FROM facility_translation_queue WHERE state='REVIEW'"));
+        assertEquals(10, provider.calls.size());
+    }
+
+    @Test void damagedKoreanMirrorCannotBeSentEvenWhenItsStoredHashMatches() {
+        jdbc.update("UPDATE toilet_translation SET name='다른 원문' WHERE locale='ko'");
+        assertEquals(RETRY, runDue());
+        assertTrue(provider.calls.isEmpty());
+        assertEquals(0, count("SELECT total_calls FROM facility_translation_usage"));
+        translations.synchronizeKoreanSource(1);
+        assertEquals(DONE, runDue());
+    }
+
+    @Test void coalescedEditsNeverReuseTranslationFromTwoVersionsAgo() {
+        assertEquals(DONE, runDue());
+        jdbc.update("UPDATE toilet SET road_address='모의로 13'");
+        translations.synchronizeKoreanSource(1);
+        jdbc.update("UPDATE toilet SET name='최근 시설'");
+        translations.synchronizeKoreanSource(1);
+        assertEquals(DONE, runDue());
+        assertEquals(5, count("SELECT COUNT(*) FROM toilet_translation WHERE locale<>'ko' AND road_address LIKE '%13'"));
+    }
+
+    @Test void retrySkipsCompletedLocalesAndKeepsValidSiblings() {
+        provider.failLocale = "ja";
+        assertEquals(RETRY, runDue());
+        assertEquals(4, translations.currentTranslations(List.of(1L)).get(1L).size());
+        provider.failLocale = null;
+        provider.calls.clear();
+        assertEquals(DONE, runDue());
+        assertEquals(List.of("en-ja"), provider.calls);
+        assertEquals(6, count("SELECT total_calls FROM facility_translation_usage"));
+    }
+
+    @Test void unconfirmedAddressNeverEntersForeignSitemapAsAnInventedValue() {
+        provider.official = false;
+        assertEquals(REVIEW, runDue());
+        assertEquals(3, count("""
+                SELECT COUNT(*) FROM toilet_translation WHERE locale IN ('en','ja','zh-cn')
+                  AND road_address IS NULL AND jibun_address IS NULL AND address_translation_status='NO_RESULT'
+                """));
+        assertEquals(2, count("SELECT COUNT(*) FROM toilet_translation WHERE address_translation_status='TRANSLATED'"));
+        var sitemap = new ToiletSitemapService(jdbc);
+        assertTrue(sitemap.entries(0,"en").isEmpty());
+        assertEquals(1, sitemap.entries(0,"ko").size());
+        assertEquals(1, sitemap.entries(0,"zh-hk").size());
+        assertFalse(queue.ready(true));
+    }
+
+    @Test void changedDuringFirstCallCannotPublishOrLoseNewestEvent() {
+        provider.onEnglish = () -> {
+            jdbc.update("UPDATE toilet SET name='더 최근 시설'");
+            translations.synchronizeKoreanSource(1);
+        };
+        assertEquals(RETRY, runDue());
+        assertEquals(0, count("SELECT COUNT(*) FROM toilet_translation WHERE locale<>'ko'"));
+        assertEquals(0, count("SELECT attempts FROM facility_translation_queue"));
+        provider.onEnglish = () -> {};
+        assertEquals(DONE, runDue());
+    }
+
+    @Test void hiddenDuringLookupStopsAllFurtherCalls() {
+        provider.onEnglish = () -> jdbc.update("UPDATE toilet SET visibility_status='HIDDEN_TEMPORARY',visibility_version=1");
+        assertEquals(RETRY, runDue());
+        assertEquals(DONE, runDue());
+        assertEquals(2, provider.calls.size());
+        assertEquals(0, count("SELECT COUNT(*) FROM toilet_translation WHERE locale<>'ko'"));
+    }
+
+    @Test void staleReviewedEnglishIsProtectedAndNotUsedAsInput() {
+        var hash = translations.resolve(1, "ko").text().sourceHash();
+        translations.saveReviewedTranslation(new TranslationInput(1,"en","Manual","Road 12",null,hash,"MANUAL"));
+        jdbc.update("UPDATE toilet SET name='수정 시설'");
+        translations.synchronizeKoreanSource(1);
+        assertEquals(REVIEW, runDue());
+        assertEquals(List.of("ko-zh-tw"), provider.calls);
+        assertEquals(1, count("SELECT COUNT(*) FROM toilet_translation WHERE locale='en' AND name='Manual' AND manual_override"));
+        assertTrue(translations.resolve(1,"en").fallbackToKorean());
+    }
+
+    @Test void reviewedHongKongTranslationSurvivesRefreshAndStaleSource() {
+        var hash = translations.resolve(1, "ko").text().sourceHash();
+        translations.saveReviewedTranslation(new TranslationInput(1,"zh-hk","已核准","原路 12",null,hash,"MANUAL"));
+        assertEquals(DONE, runDue());
+        assertEquals("已核准", translations.resolve(1, "zh-hk").text().name());
+        jdbc.update("UPDATE toilet SET name='수정 시설'");
+        translations.synchronizeKoreanSource(1);
+        assertEquals(REVIEW, runDue());
+        assertTrue(translations.resolve(1, "zh-hk").fallbackToKorean());
+        assertEquals(1, count("""
+                SELECT COUNT(*) FROM toilet_translation WHERE locale='zh-hk' AND manual_override
+                  AND name='已核准' AND road_address='原路 12' AND version=1
+                """));
+    }
+
+    @Test void manuallyReviewedTaiwanValueIsNeverAnAutomaticHongKongSource() {
+        var hash = translations.resolve(1, "ko").text().sourceHash();
+        translations.saveReviewedTranslation(new TranslationInput(1,"zh-tw","台灣譯名","測試路 12",null,hash,"MANUAL"));
+        assertEquals(REVIEW, runDue());
+        assertEquals(List.of("address", "ko-en", "en-ja", "en-zh-cn"), provider.calls);
+        assertTrue(translations.resolve(1, "zh-hk").fallbackToKorean());
+    }
+
+    @Test void concurrentTaiwanEditInvalidatesLocalConversionBeforeCommit() {
+        var hash = translations.resolve(1, "ko").text().sourceHash();
+        translations.saveMachineTranslation(new TranslationInput(1,"zh-tw","公共廁所","測試路 12",null,hash,"GOOGLE_NMT_KO"));
+        jdbc.update("UPDATE facility_translation_queue SET due_at=UTC_TIMESTAMP(6)-INTERVAL 1 SECOND");
+        var source = queue.source(queue.claim(false).orElseThrow()).orElseThrow();
+        var pivot = queue.current(source, "zh-tw").orElseThrow();
+        var hk = FacilityTranslationRefresh.hongKong(source, pivot, null).orElseThrow();
+        translations.saveReviewedTranslation(new TranslationInput(1,"zh-tw","更新譯名","測試路 12",null,hash,"MANUAL"));
+        assertThrows(FacilityTranslationQueue.Superseded.class, () -> queue.save(source, hk, Optional.empty(), pivot));
+        assertTrue(translations.resolve(1, "zh-hk").fallbackToKorean());
+        assertEquals(0, count("SELECT total_calls FROM facility_translation_usage"));
+        verifyNoInteractions(budget);
+    }
+
+    @Test void unsafeOrAlteredResultsStayOutOfPublicRows() {
+        for (String invalid : List.of("남은 한글", "Name 7", "<b>Unsafe</b>", "line\nbreak", "x".repeat(256))) {
+            jdbc.update("UPDATE toilet SET name=CONCAT(name,'가')");
+            translations.synchronizeKoreanSource(1);
+            provider.invalid = invalid;
+            assertEquals(REVIEW, runDue());
+            assertEquals(0, count("SELECT COUNT(*) FROM toilet_translation WHERE locale='zh-tw'"));
+        }
+    }
+}
