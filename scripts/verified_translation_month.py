@@ -116,10 +116,19 @@ ROLLBACK;
 
 
 def mysql(sql):
+    # The initialized database can differ from the original MySQL bootstrap settings.
+    # Use only the current API login on this host. Never put a password on the command line.
+    info = subprocess.run(['docker','inspect','--format','{{json .Config.Env}}','toilet-api'],
+                          capture_output=True, text=True, timeout=10, check=True)
+    config = dict(kv.split('=',1) for kv in json.loads(info.stdout) if '=' in kv)
+    user, password = config['SPRING_DB_USERNAME'], config['SPRING_DB_PASSWORD']
+    require(config['SPRING_DB_URL'].split('?')[0]=='jdbc:mysql://toilet-mysql:3306/toilet_db'
+            and re.fullmatch('[A-Za-z0-9_]+',user) and user != 'root'
+            and password and not any(c in password for c in '\r\n\0'), 'unexpected-db')
     cmd = ['docker','exec','-i','toilet-mysql','sh','-ec',
-           'export MYSQL_PWD="$MYSQL_PASSWORD"; exec mysql --no-defaults -u "$MYSQL_USER" '
-           '--protocol=socket --batch --skip-column-names toilet_db']
-    result = subprocess.run(cmd,input=sql,capture_output=True,text=True,timeout=20)
+           'IFS= read -r MYSQL_PWD; export MYSQL_PWD; exec mysql --no-defaults -u "$1" '
+           '--protocol=socket --batch --skip-column-names toilet_db','sh',user]
+    result = subprocess.run(cmd,input=password+'\n'+sql,capture_output=True,text=True,timeout=20)
     require(result.returncode == 0 and result.stdout.strip(), "database-check-required")
     return result.stdout.strip()
 
