@@ -30,7 +30,7 @@ public class TranslationCharacterBudget {
              WHERE budget_month=:month AND allocation BETWEEN 1 AND :monthlyMax
                AND EXISTS (SELECT 1 FROM translation_month_control verified
                             WHERE verified.budget_month=:month
-                              AND verified.character_limit BETWEEN 1 AND 30000
+                              AND verified.character_limit BETWEEN 1 AND :monthlyMax
                               AND allocation <= verified.character_limit)
                AND reserved >= 0 AND reserved + :units <= allocation
                AND budget_day BETWEEN :firstDay AND :today

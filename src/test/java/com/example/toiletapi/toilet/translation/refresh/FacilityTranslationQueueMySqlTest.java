@@ -60,6 +60,7 @@ class FacilityTranslationQueueMySqlTest {
                 new ClassPathResource("db/migration/V57__translation_nmt_allowance.sql"),
                 new ClassPathResource("db/migration/V58__facility_translation_refresh.sql"),
                 new ClassPathResource("db/migration/V59__verified_translation_month.sql"),
+                new ClassPathResource("db/migration/V60__translation_month_limits.sql"),
                 new ClassPathResource("db/cache-revalidation/V4__translation_cache_events.sql"),
                 new ClassPathResource("db/translation-refresh/install.sql")).execute(db);
         return db;
@@ -308,6 +309,28 @@ class FacilityTranslationQueueMySqlTest {
         assertFalse(queue.callsRemaining());
         jdbc.update("UPDATE facility_translation_usage SET budget_day=UTC_DATE()-INTERVAL 1 DAY");
         assertThrows(LimitReached.class, () -> queue.reserve(source));
+    }
+
+    @Test void expandedMonthlyApprovalPreservesTheUtcDailyCapAndLifetimeOffset() {
+        Source source = start();
+        var expanded = new FacilityTranslationQueue(jdbc, tx,
+                new ToiletTranslationRepository(new NamedParameterJdbcTemplate(db)), translations,
+                new FacilityTranslationSettings("test", "test", 2000, 20000));
+        jdbc.update("UPDATE translation_month_control SET call_start=2190,call_limit=15000,character_limit=450000");
+        jdbc.update("UPDATE facility_translation_usage SET total_calls=2190+14998,day_calls=1199");
+        assertFalse(queue.callsRemaining()); // The smaller configured limit is still binding.
+        assertTrue(expanded.callsRemaining());
+        expanded.reserve(source);
+        assertEquals(1200, count("SELECT day_calls FROM facility_translation_usage"));
+        assertFalse(expanded.callsRemaining());
+        assertThrows(LimitReached.class, () -> expanded.reserve(source));
+        jdbc.update("UPDATE facility_translation_usage SET budget_day=UTC_DATE()-INTERVAL 1 DAY");
+        assertTrue(expanded.callsRemaining());
+        expanded.reserve(source);
+        assertEquals(1, count("SELECT day_calls FROM facility_translation_usage"));
+        assertFalse(expanded.callsRemaining());
+        assertThrows(LimitReached.class, () -> expanded.reserve(source));
+        assertEquals(2190 + 15000, count("SELECT total_calls FROM facility_translation_usage"));
     }
 
     @Test void rollingBackTheOuterWorkNeverRefundsCalls() {

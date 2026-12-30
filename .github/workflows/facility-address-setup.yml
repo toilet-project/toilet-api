@@ -59,7 +59,7 @@ jobs:
           export PATH="$RUNNER_TEMP/cloudflared-package/usr/bin:$PATH"
           {
             printf '%s\n' FACILITY_TRANSLATION_ENABLED=true FACILITY_TRANSLATION_EXTERNAL_ENABLED=true
-            printf '%s\n' FACILITY_TRANSLATION_DAILY_CALLS=1200 FACILITY_TRANSLATION_TOTAL_CALLS=3000
+            printf '%s\n' FACILITY_TRANSLATION_DAILY_CALLS=1200 FACILITY_TRANSLATION_TOTAL_CALLS=15000
             printf 'JUSO_ENGLISH_API_KEY=%s\n' "$JUSO_ENGLISH_API_KEY"
           } | env -u JUSO_ENGLISH_API_KEY timeout 45s ssh -F /dev/null -T -i "$RUNNER_TEMP/facility-key" \
             -o IdentitiesOnly=yes -o BatchMode=yes -o PasswordAuthentication=no \
