@@ -66,16 +66,10 @@ class FacilityTranslationProviderTest {
 
     @Test
     void sendsEncodedFormOnlyAndMatchesOfficialNumberRegardlessOfStreetOrder() {
-        var form = new LinkedMultiValueMap<String, String>();
-        form.add("confmKey", "juso+key&test=");
-        form.add("currentPage", "1");
-        form.add("countPerPage", "10");
-        form.add("keyword", SOURCE);
-        form.add("resultType", "json");
         server.expect(requestTo(JUSO)).andExpect(method(HttpMethod.POST))
                 .andExpect(headerDoesNotExist("X-Goog-Api-Key"))
                 .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_FORM_URLENCODED))
-                .andExpect(content().formData(form))
+                .andExpect(content().formData(addressForm(SOURCE)))
                 .andRespond(withSuccess(jusoResponse(1, ROAD), MediaType.APPLICATION_JSON));
         assertEquals(Optional.of("12-4, Yesi 3-gil, Gasang-si"), provider.englishAddress(SOURCE, true));
     }
@@ -114,13 +108,7 @@ class FacilityTranslationProviderTest {
         String row = """
                 {"korAddr":"%s","roadAddr":"%s"}
                 """.formatted(official, english);
-        var form = new LinkedMultiValueMap<String, String>();
-        form.add("confmKey", "juso+key&test=");
-        form.add("currentPage", "1");
-        form.add("countPerPage", "10");
-        form.add("keyword", source);
-        form.add("resultType", "json");
-        server.expect(requestTo(JUSO)).andExpect(content().formData(form))
+        server.expect(requestTo(JUSO)).andExpect(content().formData(addressForm(source)))
                 .andRespond(withSuccess(jusoResponse(1, row), MediaType.APPLICATION_JSON));
         assertEquals(Optional.of(english), provider.englishAddress(source, true));
     }
@@ -146,6 +134,82 @@ class FacilityTranslationProviderTest {
         for (String json : responses)
             server.expect(requestTo(JUSO)).andRespond(withSuccess(json, MediaType.APPLICATION_JSON));
         for (String ignored : responses) assertTrue(provider.englishAddress(SOURCE, true).isEmpty());
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {
+            "가상시 예시3길12-4|가상시 예시3길 12-4|가상시 예시3길 12-4|0|12-4, Yesi 3-gil, Gasang-si",
+            "가상시 예시3길 지하 12-4|가상시 예시3길 지하12-4|가상시 예시3길 지하12-4|1|B12-4, Yesi 3-gil, Gasang-si",
+            "가상시 예시3길 12-4 (예시동, 공원센터)|가상시 예시3길 12-4 (예시동, 공원센터)|가상시 예시3길 12-4|0|12-4, Yesi 3-gil, Gasang-si"
+    })
+    void normalizesOnlyNumberSpacingAndSendsOneCompleteSearch(
+            String source, String keyword, String official, String underground, String english) {
+        String row = """
+                {"korAddr":"%s","udrtYn":"%s","roadAddr":"%s"}
+                """.formatted(official, underground, english);
+        server.expect(requestTo(JUSO)).andExpect(content().formData(addressForm(keyword)))
+                .andRespond(withSuccess(jusoResponse(1, row), MediaType.APPLICATION_JSON));
+        assertEquals(Optional.of(english), provider.englishAddress(source, true));
+    }
+
+    @Test
+    void refusesAmbiguityOrLossOfBuildingAndUndergroundInformation() {
+        String basement = """
+                {"korAddr":"가상시 예시3길 지하12-4","udrtYn":"1","roadAddr":"B12-4, Yesi 3-gil, Gasang-si"}
+                """;
+        List<String> responses = List.of(jusoResponse(1, ROAD),
+                jusoResponse(1, basement.replace("\"1\"", "\"0\"")),
+                jusoResponse(1, basement.replace("\"udrtYn\":\"1\",", "")),
+                jusoResponse(1, basement.replace("{", "{\"buldMnnm\":\"12\",\"buldSlno\":\"0\",")),
+                jusoResponse(1, basement.replace("B12-4", "12-4")),
+                jusoResponse(1, basement.replace("B12-4, Yesi 3", "B3, Yesi 12-4")),
+                jusoResponse(2, basement + "," + basement.replace("지하12", "지하 12")));
+        for (String response : responses)
+            server.expect(requestTo(JUSO)).andRespond(withSuccess(response, MediaType.APPLICATION_JSON));
+        for (String ignored : responses)
+            assertTrue(provider.englishAddress("가상시 예시3길 지하 12-4", true).isEmpty());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {" (가상동, 센터 지하)", " (가상동, 센터 A동)", " (가상동, 센터 후문)",
+            " (가상동, 센터 2층)", " (가상동, 센터 옆)", " (가상동, 센터 본관)", " (가상동, 센터, 공원)"})
+    void neverTreatsDetailsAsPartOfABuildingNote(String suffix) {
+        server.expect(requestTo(JUSO)).andRespond(withSuccess(jusoResponse(1, ROAD), MediaType.APPLICATION_JSON));
+        assertTrue(provider.englishAddress(SOURCE + suffix, true).isEmpty());
+    }
+
+    private static final String PARCEL = """
+            {"korAddr":"가상도 예시군 예시읍 공원길 10 (솔리)","mtYn":"1","lnbrMnnm":"5","lnbrSlno":"7","liNm":"Sol-ri",
+            "jibunAddr":"San 5-7 Sol-ri, Yesi-eup, Yesi-gun, Gasang-do"}
+            """;
+    private static final String PARCEL_SOURCE = "가상도 예시군 예시읍 솔리 산 5-7번지";
+
+    @Test
+    void acceptsOnlyTheRequestedParcelWhenOfficialKoreanLocalityAndLandNumbersAgree() {
+        server.expect(requestTo(JUSO))
+                .andExpect(content().formData(addressForm("가상도 예시군 예시읍 솔리 산5-7")))
+                .andRespond(withSuccess(jusoResponse(1, PARCEL), MediaType.APPLICATION_JSON));
+        assertEquals(Optional.of("San 5-7 Sol-ri, Yesi-eup, Yesi-gun, Gasang-do"),
+                provider.englishAddress(PARCEL_SOURCE, false));
+    }
+
+    @Test
+    void rejectsMissingConflictingOrAmbiguousParcelEvidence() {
+        List<String> responses = List.of(jusoResponse(1, PARCEL.replace(" (솔리)", "")),
+                jusoResponse(1, PARCEL.replace("솔리", "산리")),
+                jusoResponse(1, PARCEL.replace("예시읍", "다른읍")),
+                jusoResponse(1, PARCEL.replace("예시군", "다른군")),
+                jusoResponse(1, PARCEL.replace("\"Sol-ri\"", "\"Dareun-ri\"")),
+                jusoResponse(1, PARCEL.replace("mtYn", "missing")),
+                jusoResponse(1, PARCEL.replace("\"1\"", "\"0\"")),
+                jusoResponse(1, PARCEL.replace("San ", "")),
+                jusoResponse(1, PARCEL.replace("\"5\"", "\"7\"")),
+                jusoResponse(1, PARCEL.replace("\"7\"", "\"0\"")),
+                jusoResponse(1, PARCEL.replace("5-7", "7-5")),
+                jusoResponse(2, PARCEL + "," + PARCEL.replace("솔리", "다른리")));
+        for (String response : responses)
+            server.expect(requestTo(JUSO)).andRespond(withSuccess(response, MediaType.APPLICATION_JSON));
+        for (String ignored : responses) assertTrue(provider.englishAddress(PARCEL_SOURCE, false).isEmpty());
     }
 
     @Test
@@ -196,6 +260,16 @@ class FacilityTranslationProviderTest {
             assertEquals("Address provider unavailable", failure.getMessage());
             assertNull(failure.getCause());
         }
+    }
+
+    private static LinkedMultiValueMap<String, String> addressForm(String keyword) {
+        var form = new LinkedMultiValueMap<String, String>();
+        form.add("confmKey", "juso+key&test=");
+        form.add("currentPage", "1");
+        form.add("countPerPage", "10");
+        form.add("keyword", keyword);
+        form.add("resultType", "json");
+        return form;
     }
 
     private static String jusoResponse(int total, String rows) {

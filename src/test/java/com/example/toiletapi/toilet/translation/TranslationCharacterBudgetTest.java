@@ -31,6 +31,7 @@ class TranslationCharacterBudgetTest {
                     budget_month CHAR(7) PRIMARY KEY, allocation INT NOT NULL, reserved INT NOT NULL,
                     budget_day DATE, day_reserved INT)
                 """);
+        jdbc.execute("CREATE TABLE translation_month_control(budget_month CHAR(7) PRIMARY KEY,character_limit INT)");
         budget = at("2026-12-28T12:00:00Z");
     }
 
@@ -40,6 +41,7 @@ class TranslationCharacterBudgetTest {
 
     private void allocate(int allowance, int total, String date, Integer prior) {
         jdbc.update("INSERT INTO translation_nmt_allowance VALUES('2026-12',?,?,?,?)", allowance, total, date, prior);
+        jdbc.update("INSERT INTO translation_month_control VALUES('2026-12',30000)");
     }
 
     private void assertTotals(int total, int day) {
@@ -50,7 +52,7 @@ class TranslationCharacterBudgetTest {
     @Test void missingUnverifiedOverallocatedOrInconsistentBudgetBlocksAllCalls() {
         assertFalse(budget.available());
         assertFalse(budget.reserve(List.of("a")));
-        allocate(450_000, 200, null, null);
+        allocate(30_000, 200, null, null);
         for (String update : List.of("day_reserved=NULL",
                 "budget_day='2026-12-28',day_reserved=NULL",
                 "day_reserved=201", "day_reserved=0,budget_day='2026-11-30'",
@@ -65,7 +67,7 @@ class TranslationCharacterBudgetTest {
     }
 
     @Test void dailyResetSurvivesRestartAndCannotMoveBackwards() {
-        allocate(450_000, 400_000, "2026-12-28", 14_997);
+        allocate(30_000, 20_000, "2026-12-28", 14_997);
         assertFalse(budget.reserve(List.of("x".repeat(15_001))));
         assertFalse(budget.reserve(List.of("가\uD83C")));
         assertFalse(budget.reserve(List.of("\uDF32x")));
@@ -75,22 +77,22 @@ class TranslationCharacterBudgetTest {
         assertTrue(budget.reserve(List.of("가 ", "🌲")));
         assertFalse(budget.available());
         assertFalse(at("2026-12-29T07:30:00Z").reserve(List.of("a")));
-        assertTotals(400_003, 15_000);
+        assertTotals(20_003, 15_000);
         var tomorrow = at("2026-12-29T08:02:00Z");
         assertTrue(tomorrow.available());
         assertTrue(tomorrow.reserve(List.of("가\t🌲")));
         assertFalse(budget.reserve(List.of("b")));
-        assertTotals(400_006, 3);
+        assertTotals(20_006, 3);
     }
 
     @Test void verifiedMonthlyUsageAndApprovedAllocationAreNeverReplenished() {
-        allocate(450_000, 449_999, "2026-12-28", 0);
+        allocate(30_000, 29_999, "2026-12-28", 0);
         assertFalse(budget.reserve(List.of("ab")));
         assertTrue(budget.reserve(List.of("a")));
         assertFalse(at("2026-12-29T22:00:00Z").available());
         assertFalse(at("2026-12-29T22:00:00Z").reserve(List.of("a")));
         assertFalse(at("2027-01-01T12:00:00Z").reserve(List.of("a")));
-        assertTotals(450_000, 1);
+        assertTotals(30_000, 1);
     }
 
     @Test void monthlyAndDailyBoundaryProtectionUsesPacificAndUtc() {
@@ -101,6 +103,8 @@ class TranslationCharacterBudgetTest {
         }
         assertTotals(0, 0);
         jdbc.update("UPDATE translation_nmt_allowance SET budget_month='2026-07',budget_day='2026-07-01'");
+        assertFalse(at("2026-07-02T07:02:00Z").reserve(List.of("a")));
+        jdbc.update("INSERT INTO translation_month_control VALUES('2026-07',100)");
         assertFalse(at("2026-07-02T07:00:20Z").reserve(List.of("a")));
         assertTrue(at("2026-07-02T07:02:00Z").reserve(List.of("a")));
         assertTotals(1, 1);

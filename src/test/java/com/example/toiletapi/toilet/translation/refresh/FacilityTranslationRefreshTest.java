@@ -2,11 +2,16 @@ package com.example.toiletapi.toilet.translation.refresh;
 
 import static com.example.toiletapi.toilet.translation.refresh.FacilityTranslationRefresh.*;
 import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.Mockito.*;
 
 import com.example.toiletapi.toilet.translation.ToiletTranslationModels.Text;
+import com.example.toiletapi.toilet.translation.ToiletTranslationModels.TranslationInput;
+import com.example.toiletapi.toilet.translation.TranslationCharacterBudget;
 import com.example.toiletapi.toilet.translation.refresh.FacilityTranslationQueue.Job;
 import com.example.toiletapi.toilet.translation.refresh.FacilityTranslationQueue.Source;
+import java.time.LocalDateTime;
 import java.util.List;
+import java.util.Optional;
 import org.junit.jupiter.api.Test;
 
 class FacilityTranslationRefreshTest {
@@ -59,6 +64,57 @@ class FacilityTranslationRefreshTest {
         var stale = new Text(1, "zh-tw", "公廁", "測試3街 12-34", "測試洞 8", "previous",
                 "MACHINE_TRANSLATED", NMT, "TRANSLATED", NMT, false, 1, null, null, false);
         assertTrue(hongKong(source, stale, null).isEmpty());
+    }
+
+    @Test void addressOnlyRecheckRequiresAnUntouchedNameFromTheRightTranslationPath() {
+        var pending = new Text(1, "zh-tw", "測試公共廁所", null, null, HASH, "MACHINE_TRANSLATED",
+                NMT, "NO_RESULT", FacilityTranslationQueue.REJECTED_ADDRESS, false, 1, null, null, true);
+        assertTrue(FacilityTranslationQueue.missingAddress(pending));
+        assertTrue(hongKong(source(false, false), pending, null).isEmpty());
+        for (String other : List.of("UNAVAILABLE", "MANUAL", "MOIS_JUSO_NO_RESULT", NMT)) {
+            var unrelated = new Text(1, "zh-tw", pending.name(), null, null, HASH, "MACHINE_TRANSLATED",
+                    NMT, "NO_RESULT", other, false, 1, null, null, true);
+            assertFalse(FacilityTranslationQueue.missingAddress(unrelated));
+        }
+        var reviewed = new Text(1, "zh-tw", pending.name(), null, null, HASH, "MACHINE_TRANSLATED",
+                NMT, "NO_RESULT", pending.addressSource(), false, 1, null, LocalDateTime.now(), true);
+        assertFalse(FacilityTranslationQueue.missingAddress(reviewed));
+        var stale = new Text(1, "zh-tw", pending.name(), null, null, HASH, "MACHINE_TRANSLATED",
+                NMT, "NO_RESULT", pending.addressSource(), false, 1, null, null, false);
+        assertFalse(FacilityTranslationQueue.missingAddress(stale));
+    }
+
+    @Test void onlyAnIsolatedAddressNumberMismatchCanLeaveANameWithoutAnotherRequest() {
+        var source = source(false, false);
+        var fields = List.of("역 공중화장실", "예시3길 12-34", "예시동 8");
+        var safeNameOnly = List.of("公廁", "測試3街 34-12", "測試洞 8");
+        for (var response : List.of(safeNameOnly, List.of("公廁", "測試3街 34-12"),
+                List.of("公廁", "測試3街 34-12", "<bad>"), List.of("公廁 6", "測試3街 34-12", "測試洞 8"),
+                List.of("Name", "測試3街 34-12", "測試洞 8"))) {
+            var queue = mock(FacilityTranslationQueue.class);
+            var provider = mock(FacilityTranslationProvider.class);
+            var budget = mock(TranslationCharacterBudget.class);
+            when(queue.claim(true)).thenReturn(Optional.of(source.job()));
+            when(queue.source(source.job())).thenReturn(Optional.of(source));
+            for (String language : List.of("en", "ja", "zh-cn")) {
+                var complete = new Text(1, language, "Name", "Road 3 12-34", null, HASH, "MACHINE_TRANSLATED",
+                        NMT, "TRANSLATED", NMT, false, 1, null, null, true);
+                when(queue.current(source, language)).thenReturn(Optional.of(complete));
+            }
+            when(provider.translate("ko", "zh-tw", fields)).thenReturn(response);
+            var worker = new FacilityTranslationRefresh(queue, provider, budget);
+            assertEquals(FacilityTranslationQueue.Outcome.REVIEW, worker.runOne(true).orElseThrow());
+            verify(provider).translate("ko", "zh-tw", fields);
+            verifyNoMoreInteractions(provider);
+            if (response.equals(safeNameOnly)) {
+                var expected = new TranslationInput(1, "zh-tw", "公廁", null, null, HASH, NMT,
+                        FacilityTranslationQueue.REJECTED_ADDRESS);
+                verify(queue).save(source, expected, Optional.empty(), null);
+            } else {
+                verify(queue, never()).save(any(), any(), any(), any());
+            }
+            verify(queue, never()).save(any(), any(), any(), any(), anyBoolean());
+        }
     }
 
     @Test void preservesTheUntouchedFieldAndItsActualProvenance() {

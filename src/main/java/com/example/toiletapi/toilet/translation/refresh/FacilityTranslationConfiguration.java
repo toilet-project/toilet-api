@@ -11,7 +11,6 @@ import java.util.Optional;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
-import java.util.function.BooleanSupplier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
@@ -39,7 +38,6 @@ class FacilityTranslationConfiguration {
     private final boolean configured;
     private final boolean cacheEnabled;
     private final TranslationCharacterBudget budget;
-    private final BooleanSupplier callsRemaining;
     // Accessed only by the single-threaded poller. Never pause local work or display groups.
     private Instant externalResumeAt = Instant.MIN;
 
@@ -55,12 +53,6 @@ class FacilityTranslationConfiguration {
         this.externalEnabled = provider.isPresent();
         this.configured = settings.configured();
         this.cacheEnabled = cacheEnabled;
-        // Only checked after LIMIT. ready(true) also requires another due job, which
-        // may not exist when the last job failed to reserve its remaining characters.
-        this.callsRemaining = () -> Boolean.TRUE.equals(jdbc.queryForObject("""
-                SELECT EXISTS(SELECT 1 FROM facility_translation_usage
-                               WHERE id=1 AND total_calls<? AND (budget_day<>UTC_DATE() OR day_calls<?))
-                """, Boolean.class, settings.totalCalls(), settings.dailyCalls()));
     }
 
     boolean canStart() {
@@ -100,7 +92,7 @@ class FacilityTranslationConfiguration {
                 // Avoid spending address lookups on each next job until Pacific reset.
                 // UTC call exhaustion stays governed by queue.ready(true).
                 if (external && result.get() == FacilityTranslationQueue.Outcome.LIMIT
-                        && callsRemaining.getAsBoolean() && budget.available()) {
+                        && queue.callsRemaining() && budget.available()) {
                     externalResumeAt = now.atZone(PACIFIC).toLocalDate().plusDays(1)
                             .atStartOfDay(PACIFIC).toInstant().plusSeconds(60);
                 }

@@ -2,8 +2,6 @@ package com.example.toiletapi.toilet.translation.refresh;
 
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.mockito.ArgumentMatchers.anyString;
-import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockConstruction;
 import static org.mockito.Mockito.times;
@@ -98,8 +96,7 @@ class FacilityTranslationConfigurationTest {
                 when(queue.ready(false)).thenReturn(true);
                 when(queue.installed()).thenReturn(true);
                 when(app.getBean(TranslationCharacterBudget.class).available()).thenReturn(true);
-                when(app.getBean(JdbcTemplate.class).queryForObject(
-                        anyString(),eq(Boolean.class),eq(10L),eq(5))).thenReturn(true);
+                when(queue.callsRemaining()).thenReturn(true);
                 when(refresh.runOne(true)).thenReturn(Optional.of(FacilityTranslationQueue.Outcome.LIMIT))
                         .thenReturn(Optional.of(FacilityTranslationQueue.Outcome.DONE));
                 when(refresh.runOne(false)).thenReturn(Optional.of(FacilityTranslationQueue.Outcome.WAITING))
@@ -125,8 +122,7 @@ class FacilityTranslationConfigurationTest {
                 when(queue.ready(true)).thenReturn(true,false,true);
                 when(queue.installed()).thenReturn(true);
                 when(app.getBean(TranslationCharacterBudget.class).available()).thenReturn(true);
-                when(app.getBean(JdbcTemplate.class).queryForObject(
-                        anyString(),eq(Boolean.class),eq(10L),eq(5))).thenReturn(false);
+                when(queue.callsRemaining()).thenReturn(false);
                 when(refresh.runOne(true)).thenReturn(Optional.of(FacilityTranslationQueue.Outcome.LIMIT))
                         .thenReturn(Optional.of(FacilityTranslationQueue.Outcome.DONE));
 
