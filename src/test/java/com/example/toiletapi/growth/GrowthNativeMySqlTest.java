@@ -54,6 +54,32 @@ class GrowthNativeMySqlTest {
         jdbc.update("INSERT INTO toilet_review_submission VALUES(1,?)",id);
     }
 
+    @Test void v56OnlyKeepsTheDesignatedOwnersEarlierEvidenceAndUnlinkStillRevokes() {
+        facilityAndReview(1,"30110");
+        jdbc.update("INSERT INTO app_user VALUES(2,'ACTIVE',0)");
+        jdbc.update("INSERT INTO toilet_review VALUES(2,'00000000-0000-4000-8000-000000000002',1,2,FALSE,4,4,TRUE,'2026-10-01 12:00:00')");
+        jdbc.update("INSERT INTO toilet_review_submission VALUES(2,2)");
+        new ResourceDatabasePopulator(new ClassPathResource("db/migration/V41__align_growth_review_key_collation.sql"),
+                new ClassPathResource("db/migration/V56__toilet_private_access.sql")).execute(ds);
+        jdbc.execute("ALTER TABLE toilet ADD visibility_version BIGINT DEFAULT 0, ADD hidden_event_id BIGINT");
+        jdbc.execute("CREATE TABLE toilet_visibility_event(event_id BIGINT PRIMARY KEY,toilet_id BIGINT,action VARCHAR(24),previous_version BIGINT,occurred_at DATETIME)");
+        readCommitted.executeWithoutResult(tx->growth.initializePolicy(true));
+        for(long user:List.of(1L,2L)) {
+            assertEquals(30,readCommitted.execute(tx->growth.backfillUser(user,true)).reconcile().totalXp());
+        }
+        jdbc.update("INSERT INTO toilet_visibility_event VALUES(7,1,'HIDE_PRIVATE',0,CURRENT_TIMESTAMP+INTERVAL 1 MINUTE)");
+        jdbc.update("INSERT INTO toilet_private_access VALUES(1,1,1)");
+        jdbc.update("UPDATE toilet SET visibility_status='HIDDEN_PRIVATE',visibility_version=1,hidden_event_id=7");
+        assertEquals(30,readCommitted.execute(tx->growth.backfillUser(1,true)).reconcile().totalXp());
+        assertEquals(0,readCommitted.execute(tx->growth.backfillUser(2,true)).reconcile().totalXp());
+        assertEquals(List.of(1L),jdbc.queryForList("SELECT user_id FROM growth_review_evidence",Long.class));
+        jdbc.update("UPDATE toilet_review SET author_detached=TRUE,author_user_id=NULL WHERE review_id=1");
+        jdbc.update("DELETE FROM toilet_review_submission WHERE review_id=1");
+        assertEquals(0,readCommitted.execute(tx->growth.reconcileAfterDetach(1,
+                "00000000-0000-4000-8000-000000000001")).totalXp());
+        assertEquals(0,jdbc.queryForObject("SELECT COUNT(*) FROM growth_review_evidence",Integer.class));
+    }
+
     @Test void v41AlignsExistingReviewKeysWithV12AndKeepsGrowthData() {
         facilityAndReview(1,"30110");
         facilityAndReview(2,"30110");
