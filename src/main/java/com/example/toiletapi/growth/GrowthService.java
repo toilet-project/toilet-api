@@ -184,9 +184,11 @@ public class GrowthService {
                 GrowthLedger.currentTargets(jdbc));
     }
 
-    private ReviewCounts reviewCounts(long userId) {
+    private ReviewCounts reviewCounts(long userId,GrowthLedger.Projection projection) {
+        Set<String> retained=projection.reviews().stream().filter(GrowthLedger.Review::retentionOnly)
+                .map(GrowthLedger.Review::key).collect(Collectors.toSet());
         List<String> reasons=jdbc.query("""
-                SELECT CASE
+                SELECT r.review_key, CASE
                     WHEN NOT EXISTS (SELECT 1 FROM toilet_review_submission s
                                      WHERE s.review_id=r.review_id AND s.user_id=r.author_user_id)
                         THEN 'SUBMISSION_UNVERIFIED'
@@ -202,7 +204,11 @@ public class GrowthService {
                 LEFT JOIN toilet t ON t.toilet_id=r.toilet_id
                 LEFT JOIN growth_review_exclusion x ON x.review_id=r.review_id
                 WHERE r.author_user_id=? AND r.author_detached=FALSE
-                """,(rs,i)->rs.getString(1),userId);
+                """,(rs,i)->{
+                    String reason=rs.getString(2);
+                    return "FACILITY_HIDDEN".equals(reason) && retained.contains(rs.getString(1))
+                            ? "ELIGIBLE" : reason;
+                },userId);
         Map<String,Integer> excluded=new LinkedHashMap<>();
         for(String reason:List.of("SUBMISSION_UNVERIFIED","REVIEW_EXCLUDED","INVALID_CONTENT","FACILITY_HIDDEN"))
             excluded.put(reason,0);
@@ -222,7 +228,7 @@ public class GrowthService {
         GrowthLedger.Policy policy=ledgerPolicy(true);
         GrowthLedger.Forecast forecast=GrowthLedger.forecast(jdbc,userId,policy);
         GrowthLedger.Projection projected=forecast.projection();
-        ReviewCounts counts=reviewCounts(userId);
+        ReviewCounts counts=reviewCounts(userId,projected);
         long expected=forecast.expectedXp();
         long current=GrowthLedger.totalXp(jdbc,userId);
         return new Preview(userId,policy.rules().version(),counts.eligible(),
