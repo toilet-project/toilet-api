@@ -13,14 +13,23 @@ final class FacilityNameGuard {
             + "|(?:(지하|地下) *(?:第 *)?)?([0-9]{1,3}|[一二三四五六七八九]) *"
             + "(?:[층樓楼層层階]|f\\b|(?:(?:st|nd|rd|th) *)?(basement +)?floor\\b))");
     private static final Pattern ORDINAL = Pattern.compile("제 *([1-9])(?![0-9.-])");
-    private static final Pattern FRACTION = Pattern.compile("[0-9]\\.[0-9]+ *층");
+    private static final Pattern FRACTION = Pattern.compile(
+            "(?i)(?:(?:\\bb(?:asement)?|지하|地下) *[0-9]+\\.[0-9]+|[0-9]\\.[0-9]+ *[층階楼樓层層])");
+    private static final Pattern HALF_BASEMENT = Pattern.compile(
+            "(?i)(?:\\bBasement +([1-9][0-9]?\\.5)|(?:지하|地下) *([1-9][0-9]?\\.5) *[층階楼樓层層])$");
+    private static final Pattern SECTION = Pattern.compile("(?:[fF])? *([AB])(?:座|區|区)?");
     private static final Pattern ANNEX = Pattern.compile("(?i)별관|\\bannexe?\\b|別館|别馆|別棟|别栋");
 
     private FacilityNameGuard() {}
 
     static String verified(String from, String target, String source, String translated) {
         if (source == null || translated == null) return null;
-        if (FRACTION.matcher(source).find()) return null;
+        // A fractional basement needs an explicit, identical level. Never round it to
+        // the whole floor in the building's address or infer it from isolated digits.
+        if (FRACTION.matcher(source).find() || FRACTION.matcher(translated).find()) {
+            String level = halfBasement(source);
+            if (level == null || !level.equals(halfBasement(translated))) return null;
+        }
         if (ANNEX.matcher(source).find() && !ANNEX.matcher(translated).find()) return null;
         boolean cjk = "ja".equals(target) || "zh-tw".equals(target) || "zh-cn".equals(target);
         if ("ko".equals(from) && "zh-tw".equals(target)) {
@@ -40,7 +49,8 @@ final class FacilityNameGuard {
             int b = group(candidate);
             String number = original.group(a);
             String output = candidate.group(b);
-            if (basement(original) != basement(candidate)) return null;
+            if (basement(original) != basement(candidate)
+                    || !section(source, original).equals(section(translated, candidate))) return null;
             if (!number.equals(output)) {
                 int digit = HAN.indexOf(output);
                 if (!cjk || digit < 1 || !number.equals(Integer.toString(digit))) return null;
@@ -56,6 +66,19 @@ final class FacilityNameGuard {
                     "第" + HAN.charAt(Integer.parseInt(digit)) + "(?![" + DIGITS + "])", "第" + digit);
         }
         return translated;
+    }
+
+    private static String halfBasement(String name) {
+        var match = HALF_BASEMENT.matcher(name);
+        if (!match.find() || FRACTION.matcher(name.substring(0, match.start())).find()
+                || FLOOR.matcher(name).find()) return null;
+        return match.group(1) != null ? match.group(1) : match.group(2);
+    }
+
+    private static String section(String name, Matcher floor) {
+        // The basement prefix pattern ends at the number in e.g. "Basement 1F A".
+        var tail = SECTION.matcher(name.substring(floor.end()));
+        return tail.matches() ? tail.group(1) : "";
     }
 
     private static int group(Matcher floor) {

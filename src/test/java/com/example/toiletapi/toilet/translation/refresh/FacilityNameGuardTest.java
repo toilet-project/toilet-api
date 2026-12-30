@@ -8,6 +8,46 @@ import java.util.List;
 import org.junit.jupiter.api.Test;
 
 class FacilityNameGuardTest {
+    @Test void preservesFloorAndSectionInEveryLanguage() {
+        String ko = "민락국민체육센터 지하 1층A";
+        String en = "Minlak National Sports Center Basement 1F A";
+        String ja = "ミンラック国立スポーツセンター 地下1階 A";
+        String cn = "民乐国家体育中心地下1层A座";
+        String tw = "民樂國家體育中心地下1層A座";
+        assertEquals(en, verified("ko", "en", ko, en));
+        assertEquals(ja, verified("en", "ja", en, ja));
+        assertEquals(cn, verified("en", "zh-cn", en, cn));
+        assertEquals(tw, verified("ko", "zh-tw", ko, tw));
+        assertEquals("Center B2 B", verified("ko", "en", "센터 지하2층B", "Center B2 B"));
+        for (String changed : List.of("Center Basement 1F", "Center Basement 1F B", "Center Basement 2F A",
+                "Center 1F A", "Center Basement 1F A/B"))
+            assertNull(verified("ko", "en", ko, changed));
+        assertNull(verified("en", "ja", en, "地下1階 B"));
+        assertNull(verified("en", "zh-cn", en, "地下1层"));
+        assertNull(verified("ko", "zh-tw", ko, "地下1層B座"));
+    }
+
+    @Test void halfBasementsNeedTheSameExplicitDecimalAndGroundLevel() {
+        String ko = "북항친수공원 지하주차장 지하1.5층";
+        String en = "Bukhang Waterfront Park Underground Parking Lot, Basement 1.5";
+        String ja = "北港海辺公園地下駐車場、地下1.5階";
+        String cn = "北港海滨公园地下停车场，地下1.5层";
+        String tw = "北港海濱公園地下停車場，地下1.5層";
+        assertEquals(en, verified("ko", "en", ko, en));
+        assertEquals(ja, verified("en", "ja", en, ja));
+        assertEquals(cn, verified("en", "zh-cn", en, cn));
+        assertEquals(tw, verified("ko", "zh-tw", ko, tw));
+        for (String changed : List.of("Parking Basement 1", "Parking Basement 2.5", "Parking 1.5",
+                "Parking B1.5", "Parking Basement 1.5 and Basement 1.5", "Parking B1 Basement 1.5"))
+            assertNull(verified("ko", "en", ko, changed));
+        assertNull(verified("en", "ja", en, "地下駐車場1.5階"));
+        assertNull(verified("ko", "zh-tw", ko, "地下停車場地下1層"));
+        assertNull(verified("ko", "en", "북항친수공원 지하주차장 지상1층", en));
+        String ground = "1st floor of the underground parking lot at Bukhang Waterfront Park";
+        assertEquals(ground, verified("ko", "en", "북항친수공원 지하주차장 지상1층", ground));
+        assertEquals("北港海前公園地下駐車場1階", verified("en", "ja", ground, "北港海前公園地下駐車場1階"));
+    }
+
     @Test void aFloorMustRemainOnTheSameSideOfGroundLevel() {
         for (String name : List.of("Parking B3", "Parking Basement Level 3", "Parking Basement 3",
                 "Parking 3rd Basement Floor"))

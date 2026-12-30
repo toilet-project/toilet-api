@@ -15,6 +15,62 @@ class FacilityAddressPlanTest {
     private static final String LOT = "가상시 동구 예시동2가 산 13-2";
     private static final ObjectMapper JSON = new ObjectMapper();
 
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {
+            "망미치안센터|부산광역시 수영구|망미배산로30번길 34|망미동|451-2|망미2치안센터|true|ALIAS",
+            "민락국민체육센터 지하 1층A|경기도 의정부시|민락로 273|민락동|880|민락국민체육센터|true|STANDARD",
+            "민락국민체육센터 지하 1층B|경기도 의정부시|민락로 273|민락동|880|민락국민체육센터|true|STANDARD",
+            "구갈레스피아(어린이놀이터) 공중화장실|경기도 용인시 기흥구|중부대로 640-1|구갈동|33-3|구갈레스피아(생태연못) 입구 공중화장실|true|ADDRESS_ONLY",
+            "구갈레스피아(생태연못) 입구 공중화장실|경기도 용인시 기흥구|중부대로 640-2|구갈동|33-3|구갈레스피아(생태연못) 입구 공중화장실|true|ADDRESS_ONLY",
+            "북항친수공원 지하주차장 지하1.5층|부산광역시 동구|이순신대로 164|초량동|1259|관리동 지하1층|true|ADDRESS_ONLY",
+            "북항친수공원 지하주차장 지상1층|부산광역시 동구|이순신대로 164|초량동|1259|관리동 1층|false|ADDRESS_ONLY"
+    })
+    void limitsReviewedSitesToTheirOwnSourceAndOfficialLot(String name, String region, String street,
+            String district, String number, String note, boolean repeated, FacilityAddressPlan.Scope scope) {
+        String base = region + " " + street;
+        String lot = region + " " + district + " " + number;
+        String road = base + ", " + note + " (" + district + ")";
+        String jibun = repeated ? lot + " " + note : lot;
+        var plan = of(name, road, jibun);
+        assertFalse(plan.blocked());
+        assertTrue(plan.requiresConfirmation());
+        assertEquals(scope == FacilityAddressPlan.Scope.ALIAS, plan.requiresAliasEvidence());
+        assertEquals(scope == FacilityAddressPlan.Scope.ADDRESS_ONLY, plan.detailReview());
+        assertEquals(base, plan.road());
+        assertEquals(lot, plan.jibun());
+        String[] parts = number.split("-");
+        var row = JSON.createObjectNode().put("korAddr", base + " (" + district + ")").put("mtYn", "0")
+                .put("lnbrMnnm", parts[0]).put("lnbrSlno", parts.length == 2 ? parts[1] : "0");
+        assertTrue(plan.matchesOfficial(row));
+        assertFalse(plan.matchesOfficial(row.deepCopy().put("lnbrSlno", "9")));
+        assertFalse(plan.matchesOfficial(row.deepCopy().put("korAddr", base + "0 (" + district + ")")));
+        assertTrue(of(name, road.replace(street, street + "0"), jibun).blocked());
+        assertTrue(of(name, road, jibun.replace(number, number + "0")).blocked());
+        assertTrue(of(name, road, null).blocked());
+        assertTrue(of(name, road.replace(note, note + " 후문"), jibun).blocked());
+    }
+
+    @Test void cannotSwapEntrancesFloorsOrRecoverATruncatedDuplicate() {
+        String lot = "경기도 용인시 기흥구 구갈동 33-3 구갈레스피아(생태연못) 입구 공중화장실";
+        String road = "경기도 용인시 기흥구 중부대로 640-2, 구갈레스피아(생태연못) 입구 공중화장실 (구갈동)";
+        assertTrue(of("구갈레스피아(어린이놀이터) 공중화장실", road, lot).blocked());
+        assertTrue(of("북항친수공원 지하주차장 지하1층", "부산광역시 동구 이순신대로 164, 관리동 지하1층 (초량동)",
+                "부산광역시 동구 초량동 1259 관리동 지하1층").blocked());
+        assertTrue(of("민락국민체육센터 지하 1층A,\n민락국민체육센터 지하 1", "경기도 의정부시 민락로 273, 민락국민체육센터 (민락동)",
+                "경기도 의정부시 민락동 880 민락국민체육센터").blocked());
+    }
+
+    @Test void newFloorSectionsNeedTwoMatchingBuildingNotes() {
+        String road = BASE + ", 예시센터 (예시동2가)";
+        String jibun = LOT + " 예시센터";
+        var plan = of("예시센터 지하 2층B", road, jibun);
+        assertTrue(plan.requiresConfirmation());
+        assertFalse(plan.detailReview());
+        assertTrue(of("예시센터 지하 2층B", road, LOT).blocked());
+        assertTrue(of("옆센터 지하 2층B", road, jibun).blocked());
+        assertTrue(of("예시센터 지하 2층B, 예시센터 지하 2", road, jibun).blocked());
+    }
+
     @Test void preservesLegacyQueriesButExpandsUnambiguousMetropolitanAndRuralParcels() {
         assertEquals("가상시 예시로 지하12", of("역", "가상시 예시로 지하12", null).road());
         assertFalse(of("역", BASE, LOT).requiresConfirmation());

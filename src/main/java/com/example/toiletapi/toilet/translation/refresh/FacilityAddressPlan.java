@@ -6,7 +6,25 @@ import com.fasterxml.jackson.databind.JsonNode;
 import java.util.regex.Pattern;
 
 /** Search keys only. The Korean source, including all annotations, remains the translation identity. */
-record FacilityAddressPlan(String road, String jibun, boolean blocked, String locality) {
+record FacilityAddressPlan(String road, String jibun, boolean blocked, String locality, Scope scope) {
+    enum Scope { STANDARD, ADDRESS_ONLY, ALIAS }
+
+    FacilityAddressPlan(String road, String jibun, boolean blocked, String locality) {
+        this(road, jibun, blocked, locality, Scope.STANDARD);
+    }
+
+    boolean detailReview() {
+        return scope == Scope.ADDRESS_ONLY;
+    }
+
+    boolean requiresAliasEvidence() {
+        return scope == Scope.ALIAS;
+    }
+
+    static FacilityAddressPlan baseOnly(String road, String jibun, String locality) {
+        return new FacilityAddressPlan(road, jibun, false, locality, Scope.ADDRESS_ONLY);
+    }
+
     private static final FacilityAddressPlan BLOCKED = new FacilityAddressPlan(null, null, true, null);
     private static final String DISTRICT = "([가-힣][가-힣0-9]{0,15}[동리가])";
     private static final Pattern COMBINED = Pattern.compile(" ?\\(" + DISTRICT + "(?:, ?([^()]{1,80}))?\\)");
@@ -17,11 +35,49 @@ record FacilityAddressPlan(String road, String jibun, boolean blocked, String lo
     private static final Pattern PARKING = Pattern.compile("주차장 지하 ?([1-9][0-9]?)층");
     private static final Pattern COMMUNITY = Pattern.compile("([가-힣]+[1-9][0-9]?동) ?(?:주민센터|공공복합청사|행정복지센터)");
     private static final Pattern PARK = Pattern.compile("([1-9][0-9]?)공원\\(([가-힣]+구)\\)");
+    private static final Pattern LETTERED_FLOOR = Pattern.compile("([가-힣]{2,40}) (?:지하|지상)? ?[1-9][0-9]?층 ?[AB]");
+
+    // These annotations cannot be inferred from the name. Pin each reviewed source to its
+    // own road number, parcel and notes. The official record must still confirm both keys.
+    private record ReviewedSite(String region, String street, String locality, String number, String note,
+                                boolean repeated, Scope scope) {
+        FacilityAddressPlan plan(String rawRoad, String rawLot) {
+            String road = region + " " + street;
+            String lot = region + " " + locality + " " + number;
+            if (!(road + ", " + note + " (" + locality + ")").equals(rawRoad)
+                    || !(repeated ? lot + " " + note : lot).equals(rawLot)) return BLOCKED;
+            return new FacilityAddressPlan(road, lot, false, locality, scope);
+        }
+    }
+
+    private static ReviewedSite reviewedSite(String name) {
+        return switch (name) {
+            case "망미치안센터" -> new ReviewedSite("부산광역시 수영구", "망미배산로30번길 34", "망미동", "451-2",
+                    "망미2치안센터", true, Scope.ALIAS);
+            case "민락국민체육센터 지하 1층A", "민락국민체육센터 지하 1층B" ->
+                    new ReviewedSite("경기도 의정부시", "민락로 273", "민락동", "880", "민락국민체육센터", true, Scope.STANDARD);
+            case "구갈레스피아(어린이놀이터) 공중화장실" -> new ReviewedSite("경기도 용인시 기흥구", "중부대로 640-1",
+                    "구갈동", "33-3", "구갈레스피아(생태연못) 입구 공중화장실", true, Scope.ADDRESS_ONLY);
+            case "구갈레스피아(생태연못) 입구 공중화장실" -> new ReviewedSite("경기도 용인시 기흥구", "중부대로 640-2",
+                    "구갈동", "33-3", "구갈레스피아(생태연못) 입구 공중화장실", true, Scope.ADDRESS_ONLY);
+            case "북항친수공원 지하주차장 지하1.5층" -> new ReviewedSite("부산광역시 동구", "이순신대로 164", "초량동",
+                    "1259", "관리동 지하1층", true, Scope.ADDRESS_ONLY);
+            case "북항친수공원 지하주차장 지상1층" -> new ReviewedSite("부산광역시 동구", "이순신대로 164", "초량동",
+                    "1259", "관리동 1층", false, Scope.ADDRESS_ONLY);
+            default -> null;
+        };
+    }
 
     static FacilityAddressPlan of(String name, String road, String jibun) {
-        if (name == null || name.matches("(?s).*(?:\\p{Cc}|[0-9]층[A-Za-z]).*")) return BLOCKED;
+        if (name == null || name.matches("(?s).*\\p{Cc}.*")) return BLOCKED;
         road = normalize(road);
         jibun = normalize(jibun);
+        var reviewed = reviewedSite(name);
+        if (reviewed != null) return reviewed.plan(road, jibun);
+        // A letter belongs to the floor only if the complete building name recurs in both addresses.
+        var lettered = LETTERED_FLOOR.matcher(name);
+        boolean section = lettered.matches();
+        if (name.matches(".*[0-9]층 ?[A-Za-z].*") && (!section || road == null || jibun == null)) return BLOCKED;
         if (road == null) {
             if (jibun != null && !PARCEL.matcher(jibun).matches()
                     && !jibun.matches("[가-힣0-9]+[동리가] " + NUMBER)) return BLOCKED;
@@ -31,13 +87,13 @@ record FacilityAddressPlan(String road, String jibun, boolean blocked, String lo
         // Only propose a rural main/sub-lot. The provider must still verify legal ri,
         // mountain flag and both lot parts on a single official record.
         var rural = RURAL_LOT.matcher(road);
-        if (rural.matches() && road.matches(".*[읍면] [가-힣]+리 .*")) {
+        if (!section && rural.matches() && road.matches(".*[읍면] [가-힣]+리 .*")) {
             String parcel = searchAddress(rural.replaceFirst("$1-$2"), false);
             if (jibun != null && !sameParcel(parcel, jibun)) return BLOCKED;
             return new FacilityAddressPlan(null, parcel, false, null);
         }
 
-        var original = new FacilityAddressPlan(road, jibun, false, null);
+        var original = section ? BLOCKED : new FacilityAddressPlan(road, jibun, false, null);
         var prefix = ROAD_PREFIX.matcher(road);
         if (!prefix.find()) {
             if (sameParcel(road, jibun)) return original;
@@ -83,6 +139,7 @@ record FacilityAddressPlan(String road, String jibun, boolean blocked, String lo
             district = parts.group(2);
             lot = searchAddress(parcel.group("lot"), false);
         }
+        if (section && (!paired || !lettered.group(1).equals(building))) return BLOCKED;
         if (building != null && !safeBuilding(name, building, road, paired))
             return hasLocationDetail(road) ? BLOCKED : original;
         if (district == null) return hasLocationDetail(road) ? BLOCKED : original;

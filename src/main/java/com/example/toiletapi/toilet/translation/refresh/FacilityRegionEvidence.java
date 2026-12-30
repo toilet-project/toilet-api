@@ -13,14 +13,38 @@ final class FacilityRegionEvidence {
     private static final FacilityAddressPlan BLOCKED = new FacilityAddressPlan(null, null, true, null);
     private FacilityRegionEvidence() {}
 
+    private static boolean entrance(Text ko) {
+        return "원각사 입구".equals(ko.name())
+                && "전남광주통합특별시 동구 중앙로 197 (금남로4가)".equals(ko.roadAddress())
+                && (ko.jibunAddress() == null || ko.jibunAddress().isBlank());
+    }
+
     static boolean required(Text ko) {
-        return ko.roadAddress() != null && SHORT_ROAD.matcher(ko.roadAddress()).matches()
+        return entrance(ko) || "망미치안센터".equals(ko.name())
+                || ko.roadAddress() != null && SHORT_ROAD.matcher(ko.roadAddress()).matches()
                 || ko.roadAddress() == null && ko.jibunAddress() != null && ko.jibunAddress().startsWith("대전 ");
     }
 
     static FacilityAddressPlan plan(JdbcTemplate jdbc, Text ko, boolean lock) {
         var base = FacilityAddressPlan.of(ko.name(), ko.roadAddress(), ko.jibunAddress());
         if (!required(ko)) return base;
+        String suffix = lock ? " FOR SHARE" : "";
+        if ("망미치안센터".equals(ko.name())) {
+            // The former building label alone is not proof. Require the same public
+            // facility registration and matching public police station contact as well.
+            if (!base.requiresAliasEvidence()) return BLOCKED;
+            return jdbc.queryForList("""
+                    SELECT toilet_id FROM toilet WHERE toilet_id=? AND mng_no='202633800000100012'
+                      AND REGEXP_REPLACE(phone_number,'[^0-9]','')='0517610113'
+                    """ + suffix, Long.class, ko.toiletId()).size() == 1 ? base : BLOCKED;
+        }
+        if (entrance(ko)) {
+            boolean pending = !jdbc.queryForList("""
+                    SELECT toilet_id FROM toilet WHERE toilet_id=? AND coordinate_source='COORDINATE_REVIEW'
+                      AND latitude IS NULL AND longitude IS NULL
+                    """ + suffix, Long.class, ko.toiletId()).isEmpty();
+            return pending ? FacilityAddressPlan.baseOnly("전남광주통합특별시 동구 중앙로 197", null, "금남로4가") : base;
+        }
         if (ko.roadAddress() == null) return nearbyDistrict(jdbc, ko, base) ? base : BLOCKED;
         var shortRoad = SHORT_ROAD.matcher(ko.roadAddress());
         if (!shortRoad.matches() || ko.jibunAddress() != null) return BLOCKED;

@@ -164,9 +164,15 @@ final class FacilityTranslationQueue {
     }
 
     boolean reuse(Source source, String locale, Optional<Text> previous, Text pivot) {
+        if (source.plan().blocked() || source.plan().detailReview() || source.plan().requiresAliasEvidence()) return false;
         return tx.execute(status -> {
             var match = references.match(source.korean(), locale, pivot);
             if (match.isEmpty()) return false;
+            var input = match.get();
+            if (!Objects.equals(input.name(), FacilityPlaceNames.name(source.korean(), locale, input.name()))
+                    || !Objects.equals(input.roadAddress(), FacilityPlaceNames.normalize(source.korean(), locale, input.roadAddress(), true))
+                    || !Objects.equals(input.jibunAddress(), FacilityPlaceNames.normalize(source.korean(), locale, input.jibunAddress(), false)))
+                return false;
             // The reference and the destination stay locked through the cache event and commit.
             save(source, match.get(), previous, pivot);
             return true;
@@ -186,6 +192,8 @@ final class FacilityTranslationQueue {
     }
 
     boolean reuseRoad(Source source, Optional<Text> previous, String name, String method) {
+        if (!source.plan().requiresConfirmation() || source.plan().detailReview()
+                || source.plan().requiresAliasEvidence()) return false;
         return tx.execute(status -> {
             var road = addresses.match(source.korean(), source.plan().road());
             if (road.isEmpty()) return false;
@@ -247,6 +255,55 @@ final class FacilityTranslationQueue {
             case "ja", "zh-cn" -> officialPivot(pivot) && "GOOGLE_NMT_EN_PIVOT".equals(input.addressSource());
             default -> false;
         };
+    }
+
+    // Reconcile only current machine translations. One short transaction
+    // per facility, with the same source lock and cache events as ordinary translation.
+    int correctPlaceNames() {
+        var ids = jdbc.queryForList("""
+                SELECT toilet_id FROM toilet WHERE visibility_status='VISIBLE'
+                   AND (road_address LIKE '%신안군 지도읍 %' OR jibun_address LIKE '%신안군 지도읍 %')
+                """, Long.class);
+        int changed = 0;
+        for (long id : ids) changed += tx.execute(status -> correctPlaceNames(id));
+        return changed;
+    }
+
+    private int correctPlaceNames(long id) {
+        var locked = jdbc.queryForList("""
+                SELECT t.toilet_id FROM toilet t
+                  STRAIGHT_JOIN toilet_translation ko ON ko.toilet_id=t.toilet_id AND ko.locale='ko'
+                 WHERE t.toilet_id=? AND t.visibility_status='VISIBLE' AND NOT ko.manual_override
+                   AND ko.reviewed_at IS NULL AND BINARY t.name=BINARY ko.name
+                   AND BINARY t.road_address <=> BINARY ko.road_address
+                   AND BINARY t.jibun_address <=> BINARY ko.jibun_address
+                   AND ko.source_hash=(
+                """ + SOURCE_HASH_SQL + ") FOR UPDATE", Long.class, id);
+        if (locked.isEmpty()) return 0;
+        Text ko = repository.find(id, "ko", true).orElseThrow();
+        int changed = 0;
+        for (String locale : java.util.List.of("ja", "zh-cn", "zh-tw", "zh-hk")) {
+            String method = switch (locale) {
+                case "zh-tw" -> "GOOGLE_NMT_KO";
+                case "zh-hk" -> "LOCAL_HK_FROM_TW_V1";
+                default -> "GOOGLE_NMT_EN_PIVOT";
+            };
+            var row = repository.find(id, locale, true).orElse(null);
+            if (row == null || !row.current() || row.manualOverride() || row.reviewedAt() != null
+                    || !"MACHINE_TRANSLATED".equals(row.status()) || !"TRANSLATED".equals(row.addressStatus())
+                    || !method.equals(row.source()) || !method.equals(row.addressSource())
+                    || row.name() == null || row.name().isBlank() || !row.name().equals(row.name().strip())) continue;
+            String name = FacilityPlaceNames.name(ko, locale, row.name());
+            String road = FacilityPlaceNames.normalize(ko, locale, row.roadAddress(), true);
+            String lot = FacilityPlaceNames.normalize(ko, locale, row.jibunAddress(), false);
+            if ((name.equals(row.name()) && Objects.equals(road, row.roadAddress()) && Objects.equals(lot, row.jibunAddress()))
+                    || (row.roadAddress() != null && !FacilityTranslationRefresh.acceptable(row.roadAddress(), road, 500))
+                    || (row.jibunAddress() != null && !FacilityTranslationRefresh.acceptable(row.jibunAddress(), lot, 500)))
+                continue;
+            if (translations.saveMachineTranslation(new TranslationInput(id, locale, name, road, lot,
+                    ko.sourceHash(), row.source(), row.addressSource()))) changed++;
+        }
+        return changed;
     }
 
     // Only old backfills used the generic REVIEW code. A later decision, even
