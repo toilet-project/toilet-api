@@ -2,15 +2,24 @@ package com.example.toiletapi.toilet.translation.refresh;
 
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockConstruction;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 import com.example.toiletapi.toilet.translation.ToiletTranslationRepository;
 import com.example.toiletapi.toilet.translation.ToiletTranslationService;
 import com.example.toiletapi.toilet.translation.TranslationCharacterBudget;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import java.time.Instant;
+import java.util.Optional;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -70,5 +79,63 @@ class FacilityTranslationConfigurationTest {
             assertThat(app).hasNotFailed();
             assertThat(app.getBean(FacilityTranslationConfiguration.class).canStart()).isFalse();
         });
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            "2026-12-30T23:30:00Z,2026-12-31T08:01:00Z",
+            "2026-03-08T09:00:00Z,2026-03-09T07:01:00Z"
+    })
+    void insufficientPositiveCharacterBalanceDefersOnlyExternalJobsUntilPacificReset(
+            String firstTick, String reset) {
+        try (var queues = mockConstruction(FacilityTranslationQueue.class);
+             var workers = mockConstruction(FacilityTranslationRefresh.class)) {
+            enabled.run(app -> {
+                var worker = app.getBean(FacilityTranslationConfiguration.class);
+                var queue = queues.constructed().getFirst();
+                var refresh = workers.constructed().getFirst();
+                when(queue.ready(true)).thenReturn(true);
+                when(queue.ready(false)).thenReturn(true);
+                when(queue.installed()).thenReturn(true);
+                when(app.getBean(TranslationCharacterBudget.class).available()).thenReturn(true);
+                when(app.getBean(JdbcTemplate.class).queryForObject(
+                        anyString(),eq(Boolean.class),eq(10L),eq(5))).thenReturn(true);
+                when(refresh.runOne(true)).thenReturn(Optional.of(FacilityTranslationQueue.Outcome.LIMIT))
+                        .thenReturn(Optional.of(FacilityTranslationQueue.Outcome.DONE));
+                when(refresh.runOne(false)).thenReturn(Optional.of(FacilityTranslationQueue.Outcome.WAITING))
+                        .thenReturn(Optional.empty());
+
+                worker.poll(Instant.parse(firstTick));
+                worker.poll(Instant.parse(reset).minusSeconds(1));
+                verify(refresh).runOne(true);
+                verify(refresh,times(2)).runOne(false);
+                worker.poll(Instant.parse(reset));
+                verify(refresh,times(2)).runOne(true);
+            });
+        }
+    }
+
+    @Test void exhaustedFacilityCallsResumeAtUtcResetWithoutWaitingForPacificMidnight() {
+        try (var queues = mockConstruction(FacilityTranslationQueue.class);
+             var workers = mockConstruction(FacilityTranslationRefresh.class)) {
+            enabled.run(app -> {
+                var worker = app.getBean(FacilityTranslationConfiguration.class);
+                var queue = queues.constructed().getFirst();
+                var refresh = workers.constructed().getFirst();
+                when(queue.ready(true)).thenReturn(true,false,true);
+                when(queue.installed()).thenReturn(true);
+                when(app.getBean(TranslationCharacterBudget.class).available()).thenReturn(true);
+                when(app.getBean(JdbcTemplate.class).queryForObject(
+                        anyString(),eq(Boolean.class),eq(10L),eq(5))).thenReturn(false);
+                when(refresh.runOne(true)).thenReturn(Optional.of(FacilityTranslationQueue.Outcome.LIMIT))
+                        .thenReturn(Optional.of(FacilityTranslationQueue.Outcome.DONE));
+
+                worker.poll(Instant.parse("2026-12-30T23:58:00Z"));
+                worker.poll(Instant.parse("2026-12-30T23:59:00Z"));
+                verify(refresh).runOne(true);
+                worker.poll(Instant.parse("2026-12-31T00:00:00Z"));
+                verify(refresh,times(2)).runOne(true);
+            });
+        }
     }
 }

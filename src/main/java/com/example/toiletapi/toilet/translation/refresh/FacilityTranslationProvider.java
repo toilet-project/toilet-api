@@ -10,6 +10,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.regex.Pattern;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.http.MediaType;
@@ -23,6 +24,13 @@ import org.springframework.web.util.HtmlUtils;
 class FacilityTranslationProvider {
     private static final String GOOGLE = "https://translation.googleapis.com/language/translate/v2";
     private static final String JUSO = "https://business.juso.go.kr/addrlink/addrEngApi.do";
+    private static final Pattern FULL_ROAD = Pattern.compile(
+            "[가-힣]{2,}[시도] (?:[가-힣]+[시군구읍면] ){0,3}[가-힣0-9·.]+[로길] [1-9][0-9]{0,4}(?:-[1-9][0-9]{0,4})?");
+    private static final String LOCALITY = " ?\\([가-힣]{1,15}[동리읍면가]\\)";
+    private static final Pattern BUILDING_NOTE = Pattern.compile(LOCALITY
+            + "|(?:, ?| )(?:[가-힣A-Za-z· ㈜]|\\(주\\)){1,80}(?:" + LOCALITY + ")?");
+    private static final Pattern LOCATION_DETAIL = Pattern.compile(
+            "층|호|지하|지상|옥상|별관|본관|동(?: |\\(|$)|[동서남북]관|건너편|맞은편|인근|옆|앞|뒤|부근");
     private static final int RESPONSE_LIMIT = 64 * 1024;
     private final FacilityTranslationSettings settings;
     private final ObjectMapper mapper;
@@ -90,17 +98,36 @@ class FacilityTranslationProvider {
             JsonNode common = results.path("common");
             if (!"0".equals(common.path("errorCode").asText())) throw new IllegalStateException();
             JsonNode candidates = results.path("juso");
-            if (!"1".equals(common.path("totalCount").asText()) || !candidates.isArray() || candidates.size() != 1)
+            if (!candidates.isArray() || candidates.isEmpty() || candidates.size() > 10
+                    || !Integer.toString(candidates.size()).equals(common.path("totalCount").asText())
+                    || (!road && candidates.size() != 1))
                 return Optional.empty();
-            JsonNode candidate = candidates.get(0);
-            if (!source.equals(normalize(candidate.path("korAddr").asText("")))) return Optional.empty();
-            String translated = candidate.path(road ? "roadAddr" : "jibunAddr").textValue();
+            // Count matching Korean addresses before inspecting their translations. A duplicate
+            // remains ambiguous even if only one of the rows has a usable English address.
+            JsonNode match = null;
+            for (JsonNode candidate : candidates) {
+                String koreanAddress = candidate.path("korAddr").textValue();
+                if (koreanAddress == null || koreanAddress.isBlank()) return Optional.empty();
+                String official = normalize(koreanAddress);
+                if (!source.equals(official) && !(road && hasBuildingNote(source, official))) continue;
+                if (match != null || (candidates.size() > 1 && !FULL_ROAD.matcher(official).matches()))
+                    return Optional.empty();
+                match = candidate;
+            }
+            if (match == null) return Optional.empty();
+            String translated = match.path(road ? "roadAddr" : "jibunAddr").textValue();
             if (!FacilityTranslationRefresh.acceptable(source, translated, 500))
                 return Optional.empty();
             return Optional.of(translated.strip());
         } catch (Exception failure) {
             throw new IllegalStateException("Address provider unavailable");
         }
+    }
+
+    private static boolean hasBuildingNote(String source, String official) {
+        if (!source.startsWith(official) || !FULL_ROAD.matcher(official).matches()) return false;
+        String note = source.substring(official.length());
+        return BUILDING_NOTE.matcher(note).matches() && !LOCATION_DETAIL.matcher(note).find();
     }
 
     private JsonNode send(RestClient.RequestHeadersSpec<?> request) {
