@@ -89,6 +89,76 @@ class FacilityTranslationProviderTest {
     }
 
     @Test
+    void matchesOneCompleteRoadAmongSimilarCandidatesInEitherOrder() {
+        String main = """
+                {"korAddr":"부산광역시 중구 충장대로 24","roadAddr":"24, Chungjang-daero, Jung-gu, Busan"}
+                """;
+        String side = """
+                {"korAddr":"부산광역시 중구 충장대로5번길 24","roadAddr":"24, Chungjang-daero 5beon-gil, Jung-gu, Busan"}
+                """;
+        for (String rows : List.of(side + "," + main, main + "," + side))
+            server.expect(requestTo(JUSO)).andRespond(withSuccess(jusoResponse(2, rows), MediaType.APPLICATION_JSON));
+        for (int i = 0; i < 2; i++)
+            assertEquals(Optional.of("24, Chungjang-daero, Jung-gu, Busan"),
+                    provider.englishAddress("부산광역시 중구 충장대로 24", true));
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {
+            "서울특별시 서초구 동작대로 26, 수도석유(주)방배충전소 (방배동)|서울특별시 서초구 동작대로 26|26, Dongjak-daero, Seocho-gu, Seoul",
+            "부산광역시 영도구 태종로 727 국립한국해양대학교|부산광역시 영도구 태종로 727|727, Taejong-ro, Yeongdo-gu, Busan",
+            "부산광역시 영도구 절영로 194(영선동)|부산광역시 영도구 절영로 194|194, Jeolyeong-ro, Yeongdo-gu, Busan"
+    })
+    void usesTheEntireSearchTermAndAcceptsOnlyTrailingBuildingOrLocalityNotes(
+            String source, String official, String english) {
+        String row = """
+                {"korAddr":"%s","roadAddr":"%s"}
+                """.formatted(official, english);
+        var form = new LinkedMultiValueMap<String, String>();
+        form.add("confmKey", "juso+key&test=");
+        form.add("currentPage", "1");
+        form.add("countPerPage", "10");
+        form.add("keyword", source);
+        form.add("resultType", "json");
+        server.expect(requestTo(JUSO)).andExpect(content().formData(form))
+                .andRespond(withSuccess(jusoResponse(1, row), MediaType.APPLICATION_JSON));
+        assertEquals(Optional.of(english), provider.englishAddress(source, true));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"0", "-1", "번길", "(영선동4가)", " 1동", " A동", ", 지하", " 이층", " 삼호",
+            " 국립한국해양대학교 2층", " (방배동) 101호", " (본관)", " １２호", " / 다른로 194",
+            " A동(방배동)", " 충전소 맞은편"})
+    void neverDropsAnExtraNumberUnitOrAmbiguousSuffix(String suffix) {
+        String row = """
+                {"korAddr":"부산광역시 영도구 절영로 194","roadAddr":"194, Jeolyeong-ro, Yeongdo-gu, Busan"}
+                """;
+        server.expect(requestTo(JUSO)).andRespond(withSuccess(jusoResponse(1, row), MediaType.APPLICATION_JSON));
+        assertTrue(provider.englishAddress("부산광역시 영도구 절영로 194" + suffix, true).isEmpty());
+    }
+
+    @Test
+    void neverChoosesFromAnIncompleteListOrBreaksATieUsingEnglishText() {
+        String other = ROAD.replace("예시3길", "다른3길");
+        List<String> responses = List.of(jusoResponse(3, ROAD + "," + other),
+                jusoResponse(2, ROAD + "," + ROAD.replace("roadAddr", "missing")),
+                jusoResponse(2, ROAD + ",{}"), jusoResponse(2, ROAD.replace("12-4,", "4-12,") + "," + other));
+        for (String json : responses)
+            server.expect(requestTo(JUSO)).andRespond(withSuccess(json, MediaType.APPLICATION_JSON));
+        for (String ignored : responses) assertTrue(provider.englishAddress(SOURCE, true).isEmpty());
+    }
+
+    @Test
+    void keepsTheSingleExactMatchRuleForJibun() {
+        String row = ROAD.replace("Other", "12-4, Yesi 3-gil, Gasang-si");
+        server.expect(requestTo(JUSO)).andRespond(withSuccess(
+                jusoResponse(2, row + "," + row.replace("예시3길", "다른3길")), MediaType.APPLICATION_JSON));
+        server.expect(requestTo(JUSO)).andRespond(withSuccess(jusoResponse(1, row), MediaType.APPLICATION_JSON));
+        assertTrue(provider.englishAddress(SOURCE, false).isEmpty());
+        assertTrue(provider.englishAddress(SOURCE + " 국립한국해양대학교", false).isEmpty());
+    }
+
+    @Test
     void rejectsMissingAmbiguousAndMismatchedAddresses() {
         List<String> responses = List.of(jusoResponse(0, ""), jusoResponse(2, ROAD + "," + ROAD),
                 jusoResponse(2, ROAD), jusoResponse(1, ROAD + "," + ROAD),

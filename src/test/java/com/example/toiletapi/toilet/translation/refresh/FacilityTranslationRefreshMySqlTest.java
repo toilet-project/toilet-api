@@ -301,6 +301,34 @@ class FacilityTranslationRefreshMySqlTest {
         assertFalse(queue.ready(true));
     }
 
+    @Test void onlyRequeuedMissingAddressesAreCompletedWithoutChargingForNames() {
+        provider.official = false;
+        assertEquals(REVIEW, runDue());
+        assertFalse(queue.ready(true));
+        provider.calls.clear();
+        clearInvocations(budget);
+        provider.official = true;
+        jdbc.update("UPDATE facility_translation_queue SET state='WAITING' WHERE state='REVIEW'");
+        assertEquals(DONE, runDue());
+        assertEquals(List.of("address", "en-ja", "en-zh-cn"), provider.calls);
+        verify(budget, times(2)).reserve(List.of("Example 12"));
+        verifyNoMoreInteractions(budget);
+        assertEquals(5, count("SELECT COUNT(*) FROM toilet_translation WHERE address_translation_status='TRANSLATED'"));
+        assertEquals(3, count("SELECT COUNT(*) FROM toilet_translation WHERE locale IN ('en','ja','zh-cn')"
+                + " AND version=2 AND name=CONCAT('Name ',locale)"));
+    }
+
+    @Test void noMatchOnRecheckLeavesVersionAndNameAlone() {
+        provider.official = false;
+        assertEquals(REVIEW, runDue());
+        provider.calls.clear();
+        jdbc.update("UPDATE facility_translation_queue SET state='WAITING' WHERE state='REVIEW'");
+        assertEquals(REVIEW, runDue());
+        assertEquals(List.of("address"), provider.calls);
+        assertEquals(3, count("SELECT COUNT(*) FROM toilet_translation WHERE version=1"
+                + " AND address_translation_status='NO_RESULT'"));
+    }
+
     @Test void changedDuringFirstCallCannotPublishOrLoseNewestEvent() {
         provider.onEnglish = () -> {
             jdbc.update("UPDATE toilet SET name='더 최근 시설'");
