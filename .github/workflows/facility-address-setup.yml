@@ -1,0 +1,72 @@
+name: Stage facility address credentials
+on:
+  workflow_dispatch:
+    inputs:
+      approved_commit:
+        description: Approved main commit for first-time address setup
+        required: true
+        type: string
+
+permissions:
+  contents: read
+concurrency:
+  group: toilet-api-production
+  cancel-in-progress: false
+
+jobs:
+  stage:
+    if: >-
+      github.repository == 'toilet-project/toilet-api' &&
+      github.ref == 'refs/heads/main' &&
+      inputs.approved_commit == github.sha &&
+      vars.FACILITY_ADDRESS_SETUP_SHA == github.sha
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Prepare pinned Tunnel client
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --tlsv1.2 \
+            --connect-timeout 10 --max-time 60 \
+            https://github.com/cloudflare/cloudflared/releases/download/2026.8.3/cloudflared-linux-amd64.deb \
+            -o "$RUNNER_TEMP/cloudflared.deb"
+          printf '%s  %s\n' 660b348d473bba81997445b534e7eaefaf4c4e16331866922326c338a7013dd9 "$RUNNER_TEMP/cloudflared.deb" | sha256sum -c -
+          dpkg-deb --extract "$RUNNER_TEMP/cloudflared.deb" "$RUNNER_TEMP/cloudflared-package"
+      - name: Stage API-only file without replacing a credential or restarting a service
+        shell: bash
+        env:
+          JUSO_ENGLISH_API_KEY: ${{ secrets.JUSO_ENGLISH_API_KEY }}
+          TUNNEL_SERVICE_TOKEN_ID: ${{ secrets.TUNNEL_DEPLOY_ACCESS_CLIENT_ID }}
+          TUNNEL_SERVICE_TOKEN_SECRET: ${{ secrets.TUNNEL_DEPLOY_ACCESS_CLIENT_SECRET }}
+          DEPLOY_SSH_KEY: ${{ secrets.MINI_PC_KEY }}
+          TUNNEL_KNOWN_HOSTS: ${{ secrets.TUNNEL_DEPLOY_SSH_KNOWN_HOSTS }}
+          TUNNEL_SSH_HOST: ${{ vars.TUNNEL_DEPLOY_SSH_HOST }}
+          TUNNEL_SSH_USER: ${{ secrets.MINI_PC_USERNAME }}
+        run: |
+          set -euo pipefail
+          umask 077
+          : "${TUNNEL_SERVICE_TOKEN_ID:?missing Access ID}"
+          : "${TUNNEL_SERVICE_TOKEN_SECRET:?missing Access secret}"
+          test "$TUNNEL_SSH_HOST" = ssh-deploy.geupddong.com
+          [[ "$TUNNEL_SSH_USER" =~ ^[a-z_][a-z0-9_-]*$ ]]
+          [[ "$JUSO_ENGLISH_API_KEY" =~ ^[a-zA-Z0-9_+/=-]{10,512}$ ]]
+          printf '%s\n' "$DEPLOY_SSH_KEY" > "$RUNNER_TEMP/facility-key"
+          printf '%s\n' "$TUNNEL_KNOWN_HOSTS" > "$RUNNER_TEMP/facility-hosts"
+          ssh-keygen -y -P '' -f "$RUNNER_TEMP/facility-key" >/dev/null
+          unset DEPLOY_SSH_KEY TUNNEL_KNOWN_HOSTS
+          export PATH="$RUNNER_TEMP/cloudflared-package/usr/bin:$PATH"
+          {
+            printf '%s\n' FACILITY_TRANSLATION_ENABLED=true FACILITY_TRANSLATION_EXTERNAL_ENABLED=true
+            printf '%s\n' FACILITY_TRANSLATION_DAILY_CALLS=1200 FACILITY_TRANSLATION_TOTAL_CALLS=3000
+            printf 'JUSO_ENGLISH_API_KEY=%s\n' "$JUSO_ENGLISH_API_KEY"
+          } | env -u JUSO_ENGLISH_API_KEY timeout 45s ssh -F /dev/null -T -i "$RUNNER_TEMP/facility-key" \
+            -o IdentitiesOnly=yes -o BatchMode=yes -o PasswordAuthentication=no \
+            -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$RUNNER_TEMP/facility-hosts" \
+            -o HostKeyAlias=geupddong-mini-pc -o HostKeyAlgorithms=ssh-ed25519 \
+            -o ForwardAgent=no -o ClearAllForwardings=yes \
+            -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=2 \
+            -o 'ProxyCommand=cloudflared access ssh --hostname %h' \
+            "$TUNNEL_SSH_USER@$TUNNEL_SSH_HOST" \
+            'set -euC; umask 077; cd /home/luha/toilet-api; test "$(pwd -P)" = /home/luha/toilet-api; test ! -e .facility-translation.env; test ! -L .facility-translation.env; cat > .facility-translation.env; test "$(wc -l < .facility-translation.env)" = 5'
