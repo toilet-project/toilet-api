@@ -24,13 +24,13 @@ import org.springframework.web.util.HtmlUtils;
 class FacilityTranslationProvider {
     private static final String GOOGLE = "https://translation.googleapis.com/language/translate/v2";
     private static final String JUSO = "https://business.juso.go.kr/addrlink/addrEngApi.do";
-    private static final String REGION = "[가-힣]{2,}[시도] (?:[가-힣]+[시군구읍면] ){0,3}";
+    static final String REGION = "[가-힣]{2,}[시도] (?:[가-힣]+[시군구읍면] ){0,3}";
     private static final String ROAD = REGION + "[가-힣0-9·.]+[로길]";
-    private static final String NUMBER = "[1-9][0-9]{0,4}(?:-[1-9][0-9]{0,4})?";
-    private static final Pattern ROAD_PREFIX = Pattern.compile(
+    static final String NUMBER = "[1-9][0-9]{0,4}(?:-[1-9][0-9]{0,4})?";
+    static final Pattern ROAD_PREFIX = Pattern.compile(
             "^(" + ROAD + ") ?(?:(지하) ?)?(" + NUMBER + ")(?=$|[ ,(])");
     private static final Pattern FULL_ROAD = Pattern.compile(ROAD + " (지하)?(" + NUMBER + ")");
-    private static final Pattern PARCEL = Pattern.compile(
+    static final Pattern PARCEL = Pattern.compile(
             "(" + REGION + ")([가-힣0-9]+[동리가]) ?(산)? ?(" + NUMBER + ")(?:번지)?");
     private static final Pattern KOREAN_ROAD_LOCALITY = Pattern.compile(
             "(" + REGION + ")[가-힣0-9·.]+[로길] (?:지하 ?)?" + NUMBER + " ?\\(([가-힣0-9]+[동리가])\\)");
@@ -41,7 +41,7 @@ class FacilityTranslationProvider {
             + "|(?:, ?| )" + BUILDING + "(?:" + LOCALITY + ")?");
     private static final Pattern COMBINED_NOTE = Pattern.compile(
             " ?\\([가-힣]{1,15}[동리읍면가], ?(" + BUILDING + ")\\)");
-    private static final Pattern LOCATION_DETAIL = Pattern.compile(
+    static final Pattern LOCATION_DETAIL = Pattern.compile(
             "층|호|지하|지상|옥상|별관|본관|동(?: |\\(|$)|[동서남북]관|건너편|맞은편|인근|옆|앞|뒤|부근|입구|출구|정문|후문");
     // A legal locality (용호동, 봉래동2가) is not a unit number. Recognize
     // a named underground arcade only on an explicitly underground road.
@@ -131,6 +131,15 @@ class FacilityTranslationProvider {
     }
 
     AddressLookup lookupAddress(String korean, boolean road) {
+        return lookupAddress(korean, road, null);
+    }
+
+    AddressLookup lookupAddress(FacilityAddressPlan plan) {
+        if (plan.blocked() || !plan.requiresConfirmation()) return AddressLookup.failure(AddressIssue.DETAIL);
+        return lookupAddress(plan.road(), true, plan);
+    }
+
+    private AddressLookup lookupAddress(String korean, boolean road, FacilityAddressPlan plan) {
         if (korean == null || korean.isBlank()) return AddressLookup.failure(AddressIssue.UNKNOWN);
         String source = searchAddress(korean, road);
         try {
@@ -160,7 +169,9 @@ class FacilityTranslationProvider {
                 if (koreanAddress == null || koreanAddress.isBlank())
                     return AddressLookup.failure(AddressIssue.UNKNOWN);
                 String official = searchAddress(koreanAddress, road);
-                if (road) {
+                if (plan != null) {
+                    if (!plan.matchesOfficial(candidate)) return AddressLookup.failure(AddressIssue.MISMATCH);
+                } else if (road) {
                     if (!source.equals(official) && !hasBuildingNote(source, official)) {
                         var expected = ROAD_PREFIX.matcher(source);
                         var actual = ROAD_PREFIX.matcher(official);
@@ -244,7 +255,7 @@ class FacilityTranslationProvider {
         return translated.matches((basement ? "B ?" : "") + address.group(3) + "[ ,].+");
     }
 
-    private static boolean matchesNumber(JsonNode candidate, String prefix, String number) {
+    static boolean matchesNumber(JsonNode candidate, String prefix, String number) {
         String[] parts = number.split("-");
         return candidate.path(prefix + "Mnnm").asText().equals(parts[0])
                 && candidate.path(prefix + "Slno").asText().equals(parts.length == 2 ? parts[1] : "0");

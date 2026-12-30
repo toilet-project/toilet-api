@@ -15,7 +15,11 @@ import org.springframework.transaction.support.TransactionTemplate;
 final class FacilityTranslationQueue {
     record Job(long id, String token, int attempts, String previousHash,
                boolean nameUnchanged, boolean addressUnchanged) {}
-    record Source(Job job, Text korean, long visibilityVersion) {}
+    record Source(Job job, Text korean, long visibilityVersion, FacilityAddressPlan plan) {
+        Source(Job job, Text ko, long visibilityVersion) {
+            this(job, ko, visibilityVersion, FacilityAddressPlan.of(ko.name(), ko.roadAddress(), ko.jibunAddress()));
+        }
+    }
     enum Outcome { DONE, REVIEW, RETRY, LIMIT, WAITING }
     static final class Superseded extends RuntimeException {}
     static final class LimitReached extends RuntimeException {}
@@ -40,6 +44,7 @@ final class FacilityTranslationQueue {
                      AND total_calls<m.call_start+LEAST(m.call_limit,?))
             """;
     private final FacilityTranslationReferences references;
+    private final FacilityAddressReferences addresses;
 
     FacilityTranslationQueue(JdbcTemplate jdbc, TransactionTemplate tx, ToiletTranslationRepository repository,
                              ToiletTranslationService translations, FacilityTranslationSettings settings) {
@@ -52,6 +57,7 @@ final class FacilityTranslationQueue {
         independent.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
         independent.setTimeout(4);
         this.references = new FacilityTranslationReferences(jdbc, repository);
+        this.addresses = new FacilityAddressReferences(jdbc, repository);
     }
 
     boolean ready(boolean external) {
@@ -109,7 +115,7 @@ final class FacilityTranslationQueue {
                 """, (rs,n) -> rs.getLong(1), job.id(), job.token()).stream().findFirst();
         if (visibility.isEmpty()) return Optional.empty();
         Text ko = repository.find(job.id(), "ko", false).orElseThrow(Superseded::new);
-        return Optional.of(new Source(job, ko, visibility.get()));
+        return Optional.of(new Source(job, ko, visibility.get(), FacilityRegionEvidence.plan(jdbc, ko, false)));
     }
 
     Optional<Text> current(Source source, String locale) {
@@ -132,6 +138,8 @@ final class FacilityTranslationQueue {
                 job.id(), source.visibilityVersion(), source.korean().sourceHash(),
                 source.korean().version(), job.token());
         if (found.isEmpty() || !found.getFirst()) throw new Superseded();
+        if (FacilityRegionEvidence.required(source.korean())
+                && !source.plan().equals(FacilityRegionEvidence.plan(jdbc, source.korean(), lock))) throw new Superseded();
     }
 
     void reserve(Source source) {
@@ -165,6 +173,28 @@ final class FacilityTranslationQueue {
         });
     }
 
+    boolean acceptsAlias(Source source, Text tw, boolean lock) {
+        long id = source.job().id();
+        return FacilityHongKongAlias.accepts(source.korean(), tw,
+                repository.find(id, "en", lock).orElse(null), repository.find(id, "zh-cn", lock).orElse(null));
+    }
+
+    boolean reuseRoad(Source source, Text previous) {
+        if (!source.plan().requiresConfirmation() || !missingAddress(previous) || !"en".equals(previous.locale()))
+            return false;
+        return reuseRoad(source, Optional.of(previous), previous.name(), previous.source());
+    }
+
+    boolean reuseRoad(Source source, Optional<Text> previous, String name, String method) {
+        return tx.execute(status -> {
+            var road = addresses.match(source.korean(), source.plan().road());
+            if (road.isEmpty()) return false;
+            save(source, new TranslationInput(source.job().id(), "en", name, road.get(), null,
+                    source.korean().sourceHash(), method, "MOIS_JUSO_ORIGINAL"), previous, null);
+            return true;
+        });
+    }
+
     void save(Source source, TranslationInput result, Optional<Text> previous, Text pivot, boolean fresh) {
         if (result.toiletId() != source.job().id() || !source.korean().sourceHash().equals(result.expectedSourceHash()))
             throw new Superseded();
@@ -173,7 +203,10 @@ final class FacilityTranslationQueue {
             long id = source.job().id();
             if (pivot != null && !repository.find(id, pivot.locale(), true).equals(Optional.of(pivot)))
                 throw new Superseded();
-            if (previous.filter(row -> row.manualOverride() || (row.current()
+            if ("zh-hk".equals(result.locale()) && FacilityTranslationRefresh.latinAlias(result.name())
+                    && (pivot == null || !result.name().equals(pivot.name()) || !acceptsAlias(source, pivot, true)))
+                throw new Superseded();
+            if (previous.filter(row -> row.manualOverride() || row.reviewedAt() != null || (row.current()
                     && !addressFillOnly(row, result, pivot))).isPresent()
                     || !repository.find(id, result.locale(), true).equals(previous)) throw new Superseded();
             if (!translations.saveMachineTranslation(result)) throw new Superseded();
@@ -199,7 +232,7 @@ final class FacilityTranslationQueue {
     }
 
     static boolean officialPivot(Text en) {
-        return en != null && en.current() && !en.manualOverride() && "en".equals(en.locale())
+        return en != null && en.current() && !en.manualOverride() && en.reviewedAt() == null && "en".equals(en.locale())
                 && "TRANSLATED".equals(en.addressStatus()) && "MOIS_JUSO_ORIGINAL".equals(en.addressSource())
                 && (en.roadAddress() != null || en.jibunAddress() != null);
     }
