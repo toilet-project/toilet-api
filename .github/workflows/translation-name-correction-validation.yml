@@ -24,7 +24,7 @@ jobs:
           MYSQL_ROOT_PASSWORD: name-fix-fixture-only
           MYSQL_DATABASE: name_correction_test
         options: >-
-          --health-cmd="mysqladmin ping -h localhost -pname-fix-fixture-only"
+          --health-cmd="mysql --protocol=TCP -h 127.0.0.1 -uroot -pname-fix-fixture-only name_correction_test -e 'SELECT 1'"
           --health-interval=5s --health-timeout=5s --health-retries=20
     steps:
       - uses: actions/checkout@v4
