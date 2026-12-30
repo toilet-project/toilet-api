@@ -16,7 +16,8 @@ class ActivationTest(unittest.TestCase):
         valid = data + b"JUSO_ENGLISH_API_KEY=abcd_1234/+==\n"
         self.assertEqual("abcd_1234/+==", setup.staged_values(valid)[setup.KEY])
         for content in (data, valid + b"OTHER_KEY=x\n", valid + valid,
-                        valid.replace(b"1200", b"9000"), valid.replace(b"abcd", b"${OTHER}")):
+                        valid.replace(b"1200", b"9000"), valid.replace(b"15000", b"15001"),
+                        valid.replace(b"abcd", b"${OTHER}")):
             with self.assertRaises(ValueError):
                 setup.staged_values(content)
 

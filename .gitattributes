@@ -1,0 +1,2 @@
+# The N100 gate verifies the deployed allocator byte for byte.
+scripts/verified_translation_month.py text eol=lf

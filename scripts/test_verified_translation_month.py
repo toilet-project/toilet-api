@@ -10,16 +10,33 @@ NOW=datetime(2027,1,1,8,15,tzinfo=timezone.utc)
 
 def sample():
     return dict(pacific_day="2027-01-01",checked_utc="2027-01-01T08:14:00Z",
-                scope_confirmed=True,exclusive_nmt=True,billing_active=True,
-                credit_chars=500000,provider_daily_cap=15000,billing_project_count=2,lifetime_calls=2190,
+                scope_confirmed=True,exclusive_nmt=True,exclusive_basic_v2=True,billing_active=True,
+                credit_chars=500000,provider_daily_cap=15000,billing_project_count=3,lifetime_calls=2190,
                 projects=[dict(id=PROJECT,translation_enabled=True,month_chars=20,day_chars=20),
-                          dict(id="other-project",translation_enabled=False,month_chars=30,day_chars=0)])
+                          dict(id="geupddong-mobile-maps",translation_enabled=False,month_chars=0,day_chars=0),
+                          dict(id="parkinggood-integrity",translation_enabled=False,month_chars=0,day_chars=0)])
 
 
 class EvidenceTest(unittest.TestCase):
     def test_caps_are_inclusive(self):
-        self.assertEqual(validate(sample(),NOW)[2:5], (50,20,2190))
-        self.assertNotIn("ON DUPLICATE",issue_sql(sample(),NOW).upper())
+        self.assertEqual(validate(sample(),NOW)[2:5], (20,20,2190))
+        grant = issue_sql(sample(),NOW)
+        self.assertIn("SELECT '2027-01',450000,20,'2027-01-01',20",grant)
+        self.assertIn("SELECT '2027-01',@calls,15000,450000",grant)
+        self.assertNotIn("ON DUPLICATE",grant.upper())
+
+    def test_preexisting_usage_keeps_whole_month_exposure_check(self):
+        now = datetime(2027,1,5,8,15,tzinfo=timezone.utc)
+        e = sample() | dict(pacific_day="2027-01-05",checked_utc="2027-01-05T08:14:00Z")
+        e["projects"][0].update(month_chars=35000,day_chars=14999)
+        self.assertEqual(validate(e,now)[2:4], (35000,14999))
+        e["projects"][0].update(month_chars=35001)
+        with self.assertRaisesRegex(Hold, "unsafe-exposure"):
+            validate(e,now)
+        for month,day in [(450000,0),(35000,15000)]:
+            e["projects"][0].update(month_chars=month,day_chars=day)
+            with self.assertRaisesRegex(Hold, "no-verified-balance"):
+                validate(e,now)
 
     def test_no_inferred_zero_or_unbounded_projects(self):
         for k in sample():
@@ -27,13 +44,15 @@ class EvidenceTest(unittest.TestCase):
             del e[k]
             with self.subTest(k=k),self.assertRaises(Hold): validate(e,NOW)
         for patch in [dict(translation_enabled=True),dict(month_chars=None),dict(day_chars=False),
-                      dict(month_chars=29980),dict(id=PROJECT),dict(day_chars=2,month_chars=1)]:
+                      dict(month_chars=1),dict(id=PROJECT),dict(id="other-project"),dict(day_chars=2,month_chars=1)]:
             e=sample()
             e["projects"][1].update(patch)
             with self.subTest(patch=patch),self.assertRaises(Hold): validate(e,NOW)
 
     def test_closed_on_price_quota_or_scope_change(self):
-        for patch in [dict(provider_daily_cap=100000),dict(billing_project_count=3),dict(exclusive_nmt=False),
+        for patch in [dict(provider_daily_cap=100000),dict(billing_project_count=2),dict(exclusive_nmt=False),
+                      dict(exclusive_basic_v2=False),dict(exclusive_basic_v2=1),dict(credit_chars=500000.0),
+                      dict(billing_project_count=1,projects=sample()["projects"][:1]),
                       dict(credit_chars=0),dict(scope_confirmed=False),dict(lifetime_calls=-1),
                       dict(billing_active=False)]:
             with self.subTest(patch=patch),self.assertRaises(Hold): validate(sample()|patch,NOW)
@@ -66,10 +85,16 @@ class GrantDBTest(unittest.TestCase):
             "CREATE TABLE facility_translation_usage(id int primary key,total_calls bigint,budget_day date);"
             "INSERT INTO facility_translation_usage VALUES(1,2190,'2026-12-30');")
         sql=issue_sql(sample(),NOW)
+        # A v59-only host must roll back the larger grant, including the allowance.
+        self.assertNotEqual(0,run(init+sql,False))
+        self.assertEqual("0",run(init+"SELECT COUNT(*) FROM translation_nmt_allowance;"))
+        run(init+next(path.glob("V60__*.sql")).read_text(encoding='utf8'))
         self.assertEqual("HELD",run(init+issue_sql(sample()|dict(lifetime_calls=2),NOW)))
         self.assertEqual("ALLOCATED",run(init+sql))
         self.assertEqual("HELD",run(init+sql))
-        self.assertEqual("30000\t50\t20\t2190\t3000",run(init+"SELECT allocation,reserved,day_reserved,call_start,call_limit FROM translation_nmt_allowance JOIN translation_month_control USING(budget_month);"))
+        self.assertEqual("450000\t20\t20\t2190\t15000\t450000",run(init+"SELECT allocation,reserved,day_reserved,call_start,call_limit,character_limit FROM translation_nmt_allowance JOIN translation_month_control USING(budget_month);"))
+        for column, value in [("call_limit",15001),("character_limit",450001)]:
+            self.assertNotEqual(0,run(init+f"UPDATE translation_month_control SET {column}={value};", False))
         self.assertEqual("HELD",run(init+"UPDATE translation_nmt_allowance SET allocation=0;"+sql))
         self.assertEqual("0",run(init+"SELECT allocation FROM translation_nmt_allowance;"))
         run(init+"DELETE FROM translation_month_control;DELETE FROM translation_nmt_allowance;"

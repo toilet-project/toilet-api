@@ -35,7 +35,7 @@ final class FacilityTranslationQueue {
                   SELECT 1 FROM translation_month_control m
                    WHERE m.budget_month=DATE_FORMAT(UTC_DATE(),'%Y-%m')
                      AND m.approved_at<=UTC_TIMESTAMP(6)
-                     AND m.call_limit BETWEEN 1 AND 3000
+                     AND m.call_limit BETWEEN 1 AND 15000
                      AND total_calls>=m.call_start
                      AND total_calls<m.call_start+LEAST(m.call_limit,?))
             """;

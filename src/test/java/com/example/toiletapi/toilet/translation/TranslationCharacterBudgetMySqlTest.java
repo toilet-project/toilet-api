@@ -13,6 +13,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.springframework.core.io.ClassPathResource;
+import org.springframework.dao.DataAccessException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.init.ResourceDatabasePopulator;
@@ -48,6 +49,51 @@ class TranslationCharacterBudgetMySqlTest {
 
     private int used() {
         return jdbc.queryForObject("SELECT reserved FROM translation_nmt_allowance", Integer.class);
+    }
+
+    private void migrateLimits() {
+        new ResourceDatabasePopulator(new ClassPathResource("db/migration/V60__translation_month_limits.sql"))
+                .execute(jdbc.getDataSource());
+    }
+
+    @Test void migrationPreservesStoppedRowsAndEnforcesBothNewCeilings() {
+        allocate(0);
+        jdbc.update("UPDATE translation_nmt_allowance SET reserved=22222,day_reserved=123");
+        String ledger = "SELECT * FROM translation_nmt_allowance JOIN translation_month_control USING (budget_month)";
+        var before = jdbc.queryForMap(ledger);
+        migrateLimits();
+        assertEquals(before, jdbc.queryForMap(ledger));
+        assertFalse(budget.available());
+        assertFalse(budget.reserve(List.of("a")));
+        for (String invalid : List.of("call_limit=0", "call_limit=15001",
+                "character_limit=0", "character_limit=450001")) {
+            var failure = assertThrows(DataAccessException.class,
+                    () -> jdbc.update("UPDATE translation_month_control SET " + invalid));
+            assertInstanceOf(java.sql.SQLException.class, failure.getMostSpecificCause());
+            assertEquals(3819, ((java.sql.SQLException) failure.getMostSpecificCause()).getErrorCode());
+        }
+        assertEquals(before, jdbc.queryForMap(ledger));
+    }
+
+    @Test void fullMonthlyApprovalStillReservesTheLastCharacterOnlyOnce() throws Exception {
+        migrateLimits();
+        allocate(450_000);
+        assertFalse(budget.available());
+        assertFalse(budget.reserve(List.of("a")));
+        jdbc.update("UPDATE translation_month_control SET character_limit=450000,call_limit=15000");
+        jdbc.update("UPDATE translation_nmt_allowance SET reserved=449999,day_reserved=14999");
+        assertTrue(budget.available());
+        try (var pool = Executors.newFixedThreadPool(4)) {
+            var calls = java.util.stream.IntStream.range(0, 8)
+                    .mapToObj(i -> pool.submit(() -> budget.reserve(List.of("가")))).toList();
+            int permitted = 0;
+            for (var call : calls) if (call.get()) permitted++;
+            assertEquals(1, permitted);
+        }
+        assertEquals(450_000, used());
+        assertFalse(budget.available());
+        assertFalse(at("2026-12-29T08:02:00Z").reserve(List.of("x")));
+        assertEquals(450_000, used());
     }
 
     @Test void closedByDefaultAndNeverAutomaticallyReplenished() {

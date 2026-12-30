@@ -1,5 +1,5 @@
-"""Monthly allocation for the verified N100 API. Input is fresh console/monitoring evidence.
-The scheduler checks the billing account; this tool cannot infer that scope from one project.
+"""Manual monthly allocation for the verified N100 API using fresh evidence.
+The operator must verify exclusive Basic v2 use and the complete billing account scope.
 Without --apply this command only reads the ledger. No network requests to providers.
 """
 import argparse
@@ -12,8 +12,9 @@ from zoneinfo import ZoneInfo
 
 PT = ZoneInfo("America/Los_Angeles")
 PROJECT = "project-a89d2fb9-4c1a-4a14-98c"
-MAX_CHARS = 30_000
-MAX_CALLS = 3_000
+EXPECTED_PROJECTS = frozenset((PROJECT, "geupddong-mobile-maps", "parkinggood-integrity"))
+MAX_CHARS = 450_000
+MAX_CALLS = 15_000
 DAILY = 15_000
 
 
@@ -48,8 +49,10 @@ def validate(evidence, now):
     require(0 <= (now-observation).total_seconds() < 600 and observation.astimezone(PT).date().isoformat() == day,
             "stale-observation")
     require(evidence.get("scope_confirmed") is True and evidence.get("exclusive_nmt") is True
-            and evidence.get("billing_active") is True and evidence.get("credit_chars") == 500_000
-            and evidence.get("provider_daily_cap") == DAILY, "unverified-scope-or-price")
+            and evidence.get("exclusive_basic_v2") is True and evidence.get("billing_active") is True
+            and type(evidence.get("credit_chars")) is int and evidence["credit_chars"] == 500_000
+            and type(evidence.get("provider_daily_cap")) is int and evidence["provider_daily_cap"] == DAILY,
+            "unverified-scope-or-price")
     items = evidence.get("projects")
     count = evidence.get("billing_project_count")
     require(type(items) is list and type(count) is int and count == len(items) and count > 0,
@@ -65,9 +68,11 @@ def validate(evidence, now):
         require(p.get("translation_enabled") is (pid == PROJECT), "unbounded-project")
         m, d = p.get("month_chars"), p.get("day_chars")
         require(type(m) is int and type(d) is int and 0 <= d <= m, "unknown-usage")
+        require(pid == PROJECT or m == 0, "shared-use")
         used += m
         today += d
-    require(PROJECT in ids and used < MAX_CHARS and today < DAILY, "no-verified-balance")
+    require(ids == EXPECTED_PROJECTS, "unexpected-project-list")
+    require(used < MAX_CHARS and today < DAILY, "no-verified-balance")
     # Even a full 31-day month at the supplier hard cap must fit with prior other use.
     require(used + 31*DAILY <= 500_000, "unsafe-exposure")
     baseline = evidence.get("lifetime_calls")

@@ -95,6 +95,27 @@ class TranslationCharacterBudgetTest {
         assertTotals(30_000, 1);
     }
 
+    @Test void fullMonthlyCeilingRequiresApprovalAndNeverBypassesTheDailyLimit() {
+        allocate(450_000, 449_998, "2026-12-28", 14_999);
+        // Migration cannot increase a smaller approval. Reject broken control rows too.
+        assertFalse(budget.available());
+        assertFalse(budget.reserve(List.of("a")));
+        jdbc.update("UPDATE translation_month_control SET character_limit=450001");
+        assertFalse(budget.available());
+        assertFalse(budget.reserve(List.of("a")));
+        jdbc.update("UPDATE translation_month_control SET character_limit=450000");
+        assertTrue(budget.available());
+        assertFalse(budget.reserve(List.of("ab")));
+        assertTrue(budget.reserve(List.of("a")));
+        assertFalse(budget.available());
+        assertTotals(449_999, 15_000);
+        var tomorrow = at("2026-12-29T08:02:00Z");
+        assertTrue(tomorrow.reserve(List.of("b")));
+        assertFalse(tomorrow.available());
+        assertFalse(tomorrow.reserve(List.of("c")));
+        assertTotals(450_000, 1);
+    }
+
     @Test void monthlyAndDailyBoundaryProtectionUsesPacificAndUtc() {
         allocate(100, 0, "2026-12-01", 0);
         for (String timestamp : List.of("2026-12-01T05:00:00Z", "2026-12-01T08:00:10Z",
