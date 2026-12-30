@@ -236,11 +236,12 @@ final class FacilityTranslationRefresh {
         String jibun = keepAddress ? old.jibunAddress() : null;
         if (!keepAddress) {
             AddressLookup result;
-            if (FacilityTranslationProvider.hasLocationDetail(ko.roadAddress())) {
-                result = AddressLookup.failure(AddressIssue.DETAIL);
-            } else if (!present(ko.roadAddress())) {
+            if (!present(ko.roadAddress()) || FacilityTranslationProvider.sameParcel(
+                    ko.roadAddress(), ko.jibunAddress())) {
                 result = officialAddress(source, ko.jibunAddress(), false);
                 jibun = result.value();
+            } else if (FacilityTranslationProvider.hasLocationDetail(ko.roadAddress())) {
+                result = AddressLookup.failure(AddressIssue.DETAIL);
             } else {
                 result = officialAddress(source, ko.roadAddress(), true);
                 road = result.value();

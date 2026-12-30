@@ -185,6 +185,21 @@ class FacilityTranslationProviderTest {
     private static final String PARCEL_SOURCE = "가상도 예시군 예시읍 솔리 산 5-7번지";
 
     @Test
+    void legalLocalityAndUndergroundShoppingCentreAreNotFloorOrUnitNumbers() {
+        var road = "가상시 예시로 지하56, 가상지하상가 (예시로1가)";
+        assertTrue(FacilityTranslationProvider.supportsRecovery(road, null));
+        assertFalse(FacilityTranslationProvider.hasLocationDetail(road));
+        assertTrue(FacilityTranslationProvider.undergroundRoad(road));
+        assertTrue(FacilityTranslationProvider.hasLocationDetail(road + " 2층"));
+        assertTrue(FacilityTranslationProvider.hasLocationDetail(road.replace("지하56", "56")));
+        assertFalse(FacilityTranslationProvider.hasLocationDetail(SOURCE + " (용호동)"));
+        assertFalse(FacilityTranslationProvider.hasLocationDetail(SOURCE + " (봉래동2가)"));
+        assertTrue(FacilityTranslationProvider.hasLocationDetail(SOURCE + " (2층)"));
+        assertTrue(FacilityTranslationProvider.sameParcel("가상시 예시동 산 12-3", "가상시 예시동 산12-3"));
+        assertFalse(FacilityTranslationProvider.sameParcel("가상시 예시동 산 12", "가상시 예시동 12"));
+    }
+
+    @Test
     void recoverySelectionUsesNewlySupportedFormsAndKeepsSeparateLocationChecks() {
         assertFalse(FacilityTranslationProvider.supportsRecovery(null, null));
         assertFalse(FacilityTranslationProvider.supportsRecovery(SOURCE, "가상동 123"));

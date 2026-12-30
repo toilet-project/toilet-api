@@ -43,6 +43,13 @@ class FacilityTranslationProvider {
             " ?\\([가-힣]{1,15}[동리읍면가], ?(" + BUILDING + ")\\)");
     private static final Pattern LOCATION_DETAIL = Pattern.compile(
             "층|호|지하|지상|옥상|별관|본관|동(?: |\\(|$)|[동서남북]관|건너편|맞은편|인근|옆|앞|뒤|부근|입구|출구|정문|후문");
+    // A legal locality (용호동, 봉래동2가) is not a unit number. Recognize
+    // a named underground arcade only on an explicitly underground road.
+    // Neither rule removes words or numbers from the official match.
+    private static final String DISTRICT_NOTE = " ?\\([가-힣]{1,15}(?:동|리|읍|면|[동로][1-9][0-9]?가)\\)";
+    private static final Pattern DISTRICT_ONLY = Pattern.compile(DISTRICT_NOTE);
+    private static final Pattern UNDERGROUND_ARCADE = Pattern.compile(
+            ", ?([가-힣]{1,15})지하상가" + DISTRICT_NOTE);
     private static final int RESPONSE_LIMIT = 64 * 1024;
     private final FacilityTranslationSettings settings;
     private final ObjectMapper mapper;
@@ -207,7 +214,17 @@ class FacilityTranslationProvider {
         String source = searchAddress(road, true);
         var prefix = ROAD_PREFIX.matcher(source);
         if (!prefix.find()) return LOCATION_DETAIL.matcher(source).find();
+        String note = source.substring(prefix.end());
+        if (DISTRICT_ONLY.matcher(note).matches()) return false;
+        var arcade = UNDERGROUND_ARCADE.matcher(note);
+        if (prefix.group(2) != null && arcade.matches()
+                && !LOCATION_DETAIL.matcher(arcade.group(1)).find()) return false;
         return prefix.end() != source.length() && !hasBuildingNote(source, prefix.group());
+    }
+
+    static boolean sameParcel(String road, String jibun) {
+        if (road == null || jibun == null || !PARCEL.matcher(normalize(jibun)).matches()) return false;
+        return searchAddress(road, false).equals(searchAddress(jibun, false));
     }
 
     static boolean undergroundRoad(String road) {
