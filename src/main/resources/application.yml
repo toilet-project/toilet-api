@@ -26,6 +26,15 @@ app:
   duplicate-facilities:
     enabled: ${DUPLICATE_FACILITIES_ENABLED:false}
 
+facility-translation:
+  # Local checks require both web cache delivery and the opt-in capture triggers.
+  enabled: ${FACILITY_TRANSLATION_ENABLED:${WEB_CACHE_REVALIDATION_ENABLED:false}}
+  external-enabled: ${FACILITY_TRANSLATION_EXTERNAL_ENABLED:false}
+  google-key: ${GOOGLE_TRANSLATION_API_KEY:}
+  juso-key: ${JUSO_ENGLISH_API_KEY:}
+  daily-calls: ${FACILITY_TRANSLATION_DAILY_CALLS:0}
+  total-calls: ${FACILITY_TRANSLATION_TOTAL_CALLS:0}
+
 display-group-translation:
   enabled: ${DISPLAY_GROUP_TRANSLATION_ENABLED:false}
   api-key: ${GOOGLE_TRANSLATION_API_KEY:}
