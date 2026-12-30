@@ -1,5 +1,6 @@
 package com.example.toiletapi.quality.service;
 
+import com.example.toiletapi.toilet.translation.TranslationCharacterBudget;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.net.http.HttpClient;
@@ -16,21 +17,25 @@ import org.springframework.web.client.RestClient;
 
 @Service
 public class DisplayGroupTranslator {
+    static final class BudgetDeferred extends DisplayGroupTranslationException {}
+
     private final RestClient client;
     private final ObjectMapper mapper;
     private final boolean enabled;
+    private final TranslationCharacterBudget budget;
 
     @Autowired
     public DisplayGroupTranslator(@Value("${display-group-translation.enabled:false}") boolean enabled,
                                   @Value("${display-group-translation.api-key:}") String apiKey,
-                                  ObjectMapper mapper) {
-        this(createClient(apiKey), mapper, enabled && StringUtils.hasText(apiKey));
+                                  ObjectMapper mapper, TranslationCharacterBudget budget) {
+        this(createClient(apiKey), mapper, enabled && StringUtils.hasText(apiKey), budget);
     }
 
-    DisplayGroupTranslator(RestClient client, ObjectMapper mapper, boolean enabled) {
+    DisplayGroupTranslator(RestClient client, ObjectMapper mapper, boolean enabled, TranslationCharacterBudget budget) {
         this.client = client;
         this.mapper = mapper;
         this.enabled = enabled;
+        this.budget = budget;
     }
 
     private static RestClient createClient(String apiKey) {
@@ -54,15 +59,18 @@ public class DisplayGroupTranslator {
             throw new DisplayGroupTranslationException();
         }
         try {
+            List<String> fields = List.copyOf(sourceNames);
             Map<String, Object> body = new LinkedHashMap<>();
-            body.put("q", sourceNames);
+            body.put("q", fields);
             body.put("source", "ko");
             body.put("target", "en");
             body.put("format", "text");
+            body.put("model", "nmt");
+            if (!budget.reserve(fields)) throw new BudgetDeferred();
             String response = client.post().uri("/language/translate/v2")
                     .body(body).retrieve().body(String.class);
             JsonNode translations = mapper.readTree(response).path("data").path("translations");
-            if (!translations.isArray() || translations.size() != sourceNames.size()) {
+            if (!translations.isArray() || translations.size() != fields.size()) {
                 throw new DisplayGroupTranslationException();
             }
             List<String> values = new java.util.ArrayList<>(translations.size());

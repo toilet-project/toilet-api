@@ -34,6 +34,8 @@ import java.util.Optional;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mock;
 import org.mockito.ArgumentCaptor;
 import org.mockito.junit.jupiter.MockitoExtension;
@@ -172,8 +174,9 @@ class CoordinateQualityServiceTest {
                 eq("TOILET_DISPLAY_GROUP"), eq(31L), any(Map.class));
     }
 
-    @Test
-    void createsDisplayGroupByMovingCurrentToiletToMarkerCoordinates() {
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void createsDisplayGroupByMovingCurrentToiletToMarkerCoordinates(boolean deferred) {
         Long adminId = 7L;
         Long toiletId = 101L;
         BigDecimal currentLatitude = new BigDecimal("37.5000000");
@@ -191,7 +194,7 @@ class CoordinateQualityServiceTest {
         when(displayGroupRepository.matchingToiletIds(List.of(toiletId, 202L, 203L), latitude, longitude))
                 .thenReturn(List.of(toiletId, 202L, 203L));
         when(displayGroupRepository.create("XXX문화원", latitude, longitude, adminId)).thenReturn(41L);
-        when(displayGroupTranslator.translate("XXX문화원")).thenReturn("XXX Cultural Center");
+        stubTranslation("XXX문화원", "XXX Cultural Center", deferred);
 
         var result = service.createMapDisplayGroup(adminId, toiletId, new CreateMapDisplayGroupRequest(
                 CreateMapDisplayGroupRequest.Direction.CURRENT_TO_MARKER, " XXX문화원 ",
@@ -201,7 +204,7 @@ class CoordinateQualityServiceTest {
         verify(toilet).applyAdminConfirmedCoordinates(latitude, longitude, "경기도 하남시 미사대로 750", "지번 주소");
         verify(toiletRepository).flush();
         verify(displayGroupRepository).create("XXX문화원", latitude, longitude, adminId);
-        verify(displayGroupRepository).saveMachineEnglishDisplayName(41L, "XXX문화원", "XXX Cultural Center");
+        verifyTranslation(41L, "XXX문화원", "XXX Cultural Center", deferred, result.englishDisplayName());
         verify(displayGroupRepository).replaceMembers(41L, List.of(toiletId, 202L, 203L));
         verify(revisionRepository).saveAll(anyList());
         verify(translations).synchronizeKoreanSource(toiletId);
@@ -313,8 +316,9 @@ class CoordinateQualityServiceTest {
         org.mockito.Mockito.verifyNoInteractions(toiletRepository, revisionRepository, auditLogService);
     }
 
-    @Test
-    void savesSelectedToiletsAsNamedMapGroup() {
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void savesSelectedToiletsAsNamedMapGroup(boolean deferred) {
         BigDecimal latitude = new BigDecimal("36.4000000");
         BigDecimal longitude = new BigDecimal("127.3000000");
         var coordinateGroup = new DuplicateCoordinateGroupResponse("group-key", latitude, longitude, 3,
@@ -325,15 +329,14 @@ class CoordinateQualityServiceTest {
         when(displayGroupRepository.matchingToiletIds(List.of(11L, 12L, 13L), latitude, longitude))
                 .thenReturn(List.of(11L, 12L, 13L));
         when(displayGroupRepository.create("XXX문화원", latitude, longitude, 7L)).thenReturn(21L);
-        when(displayGroupTranslator.translate("XXX문화원")).thenReturn("XXX Cultural Center");
+        stubTranslation("XXX문화원", "XXX Cultural Center", deferred);
 
         var result = service.saveDisplayGroup(7L, "group-key",
                 new SaveToiletDisplayGroupRequest(null, " XXX문화원 ", List.of(11L, 12L, 13L)));
 
         org.junit.jupiter.api.Assertions.assertEquals(21L, result.id());
         org.junit.jupiter.api.Assertions.assertEquals("XXX문화원", result.displayName());
-        org.junit.jupiter.api.Assertions.assertEquals("XXX Cultural Center", result.englishDisplayName());
-        verify(displayGroupRepository).saveMachineEnglishDisplayName(21L, "XXX문화원", "XXX Cultural Center");
+        verifyTranslation(21L, "XXX문화원", "XXX Cultural Center", deferred, result.englishDisplayName());
         verify(displayGroupRepository).replaceMembers(21L, List.of(11L, 12L, 13L));
         verify(auditLogService).record(eq(7L), eq(AuditAction.TOILET_DISPLAY_GROUP_SAVED),
                 eq("TOILET_DISPLAY_GROUP"), eq(21L), any(Map.class));
@@ -386,8 +389,9 @@ class CoordinateQualityServiceTest {
         verify(displayGroupRepository, never()).create(anyString(), any(), any(), any());
     }
 
-    @Test
-    void retranslatesWhenAnExistingGroupsKoreanNameChanges() {
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void retranslatesWhenAnExistingGroupsKoreanNameChanges(boolean deferred) {
         BigDecimal latitude = new BigDecimal("36.4000000");
         BigDecimal longitude = new BigDecimal("127.3000000");
         var coordinateGroup = new DuplicateCoordinateGroupResponse("group-key", latitude, longitude, 2,
@@ -400,15 +404,38 @@ class CoordinateQualityServiceTest {
         when(displayGroupRepository.belongsToCoordinates(21L, latitude, longitude)).thenReturn(true);
         when(displayGroupRepository.findCurrentEnglishDisplayName(21L, "XXX문화원 별관"))
                 .thenReturn(Optional.empty());
-        when(displayGroupTranslator.translate("XXX문화원 별관"))
-                .thenReturn("XXX Cultural Center Annex");
+        stubTranslation("XXX문화원 별관", "XXX Cultural Center Annex", deferred);
 
-        service.saveDisplayGroup(7L, "group-key",
+        var result = service.saveDisplayGroup(7L, "group-key",
                 new SaveToiletDisplayGroupRequest(21L, "XXX문화원 별관", List.of(11L, 12L)));
 
         verify(displayGroupTranslator).translate("XXX문화원 별관");
-        verify(displayGroupRepository).saveMachineEnglishDisplayName(
-                21L, "XXX문화원 별관", "XXX Cultural Center Annex");
+        verify(displayGroupRepository).update(21L, "XXX문화원 별관", 7L);
+        verifyTranslation(21L, "XXX문화원 별관", "XXX Cultural Center Annex", deferred, result.englishDisplayName());
     }
 
+    @Test
+    void unexpectedTranslationFailureStillStopsGroupCreation() {
+        when(displayGroupTranslator.translate("XXX문화원")).thenThrow(new DisplayGroupTranslationException());
+        org.junit.jupiter.api.Assertions.assertThrows(DisplayGroupTranslationException.class,
+                () -> service.saveDisplayGroup(7L, "group-key",
+                        new SaveToiletDisplayGroupRequest(null, "XXX문화원", List.of(11L, 12L))));
+        org.mockito.Mockito.verifyNoInteractions(displayGroupRepository);
+    }
+
+    private void stubTranslation(String name, String english, boolean deferred) {
+        var translation = when(displayGroupTranslator.translate(name));
+        if (deferred) translation.thenThrow(new DisplayGroupTranslator.BudgetDeferred());
+        else translation.thenReturn(english);
+    }
+
+    private void verifyTranslation(long id, String name, String english, boolean deferred, String actual) {
+        if (deferred) {
+            org.junit.jupiter.api.Assertions.assertNull(actual);
+            verify(displayGroupRepository, never()).saveMachineEnglishDisplayName(any(), any(), any());
+        } else {
+            org.junit.jupiter.api.Assertions.assertEquals(english, actual);
+            verify(displayGroupRepository).saveMachineEnglishDisplayName(id, name, english);
+        }
+    }
 }

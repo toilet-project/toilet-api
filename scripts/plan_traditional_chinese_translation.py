@@ -102,7 +102,7 @@ def query(sql, credentials):
 def ledger_progress(path=LEDGER_PATH, source_texts=None):
     if not path.is_file():
         return None
-    connection = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5)
+    connection = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=5)
     try:
         requests = connection.execute("SELECT locale,COUNT(*),SUM(input_chars),"
             "SUM(CASE WHEN output_chars IS NOT NULL THEN input_chars ELSE 0 END),"

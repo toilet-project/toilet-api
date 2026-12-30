@@ -4,11 +4,12 @@ on:
     branches: [main, develop]
     paths:
       - 'scripts/*translation*'
+      - 'scripts/translate_region_names.py'
+      - '.github/workflows/*translation*.yml'
       - 'scripts/data/facility-name-corrections-20260925.json'
       - 'src/main/resources/db/migration/V26__*'
       - 'src/main/resources/db/migration/V29__*'
       - 'src/main/resources/db/cache-revalidation/V4__*'
-      - '.github/workflows/translation-name-correction-validation.yml'
   workflow_dispatch:
 permissions:
   contents: read
@@ -27,6 +28,8 @@ jobs:
           --health-interval=5s --health-timeout=5s --health-retries=20
     steps:
       - uses: actions/checkout@v4
+      - name: Verify offline translation paths
+        run: python3 -B -m unittest scripts.test_translation_offline scripts.test_translation_pilot scripts.test_translation_full scripts.test_translation_korean_traditional
       - name: Guard tests and disposable MySQL transaction tests
         env:
           NAME_FIX_TEST_CONTAINER: ${{ job.services.mysql.id }}
