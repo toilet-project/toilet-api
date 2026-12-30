@@ -189,6 +189,7 @@ final class FacilityTranslationRefresh {
         if (rejectedText) return Outcome.REVIEW;
         if (retry) return Outcome.RETRY;
         if (waiting) return Outcome.WAITING;
+        if (source.plan().detailReview()) review.record("EN_ADDR_DETAIL");
         if (review.first != null) return Outcome.REVIEW;
         return Outcome.DONE;
     }
@@ -215,6 +216,7 @@ final class FacilityTranslationRefresh {
         boolean keepName = keepName(source.job(), old);
         boolean keepAddress = keepAddress(source.job(), old);
         String name = keepName ? old.name() : hongKongName(tw.name());
+        name = FacilityPlaceNames.name(ko, "zh-hk", name);
         String road = keepAddress ? old.roadAddress() : hongKongSpelling(tw.roadAddress());
         String jibun = keepAddress ? old.jibunAddress() : hongKongSpelling(tw.jibunAddress());
         Issue nameIssue = issue(ko.name(), name, 255);
@@ -225,6 +227,8 @@ final class FacilityTranslationRefresh {
             review.record("zh-hk", "NAME", nameIssue);
             return Optional.empty();
         }
+        road = FacilityPlaceNames.normalize(ko, "zh-hk", road, true);
+        jibun = FacilityPlaceNames.normalize(ko, "zh-hk", jibun, false);
         Issue addressIssue = chineseAddressIssue(ko.roadAddress(), road);
         if (addressIssue == null) addressIssue = chineseAddressIssue(ko.jibunAddress(), jibun);
         if (addressIssue != null) {
@@ -319,6 +323,7 @@ final class FacilityTranslationRefresh {
         var batch = translate(source, base.locale(), locale, fields, !keepName, review);
         var values = batch.values().iterator();
         String name = keepName ? old.name() : values.next();
+        if (!keepName) name = FacilityPlaceNames.name(source.korean(), locale, name);
         String method = switch (locale) {
             case "zh-tw" -> "GOOGLE_NMT_KO";
             default -> "GOOGLE_NMT_EN_PIVOT";
@@ -333,7 +338,13 @@ final class FacilityTranslationRefresh {
         }
         String road = keepAddress ? old.roadAddress() : present(base.roadAddress()) ? values.next() : null;
         String jibun = keepAddress ? old.jibunAddress() : present(base.jibunAddress()) ? values.next() : null;
-        return new TranslationInput(base.toiletId(), locale, name, road, jibun, source.korean().sourceHash(),
+        String checkedRoad = FacilityPlaceNames.normalize(source.korean(), locale, road, true);
+        String checkedLot = FacilityPlaceNames.normalize(source.korean(), locale, jibun, false);
+        if ((road != null && checkedRoad == null) || (jibun != null && checkedLot == null)) {
+            review.record(locale, "ADDR", Issue.LOCAL);
+            throw new InvalidText();
+        }
+        return new TranslationInput(base.toiletId(), locale, name, checkedRoad, checkedLot, source.korean().sourceHash(),
                 keepName ? old.source() : method, keepAddress ? old.addressSource()
                 : hasAddress(base) ? method : "UNAVAILABLE");
     }

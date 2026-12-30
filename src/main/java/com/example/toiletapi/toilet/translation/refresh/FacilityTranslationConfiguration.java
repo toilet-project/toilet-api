@@ -73,6 +73,8 @@ class FacilityTranslationConfiguration {
     private void recover(int attempt) {
         try {
             if (!queue.installed()) throw new IllegalStateException();
+            int corrected = queue.correctPlaceNames();
+            if (corrected > 0) log.info("Facility address localizations corrected: {}", corrected);
             int count = queue.recoverAddresses();
             if (count > 0) log.info("Facility address backfills scheduled: {}", count);
         } catch (RuntimeException failed) {

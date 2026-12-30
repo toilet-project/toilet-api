@@ -80,6 +80,32 @@ class FacilityTranslationRefreshMySqlTest {
         translations.synchronizeKoreanSource(1);
     }
 
+    @Test void localPlaceRepairPreservesNamesNumbersAndProtectedTranslationsWithoutCalls() {
+        for (long id = 2; id <= 7; id++) {
+            jdbc.update("""
+                    INSERT INTO toilet(toilet_id,name,road_address,jibun_address)
+                    VALUES (?, '젓갈타운 A','전남광주통합특별시 신안군 지도읍 해제지도로 1283-24',
+                            '전남광주통합특별시 신안군 지도읍 읍내리 350-8')
+                    """, id);
+            translations.synchronizeKoreanSource(id);
+            String hash = jdbc.queryForObject("SELECT source_hash FROM toilet_translation WHERE toilet_id=? AND locale='ko'", String.class, id);
+            assertTrue(translations.saveMachineTranslation(new TranslationInput(id, "zh-tw", "海鮮城 A",
+                    "新安郡知島邑海濟島路1283-24", "新安郡智道邑內裡350-8", hash, "GOOGLE_NMT_KO", "GOOGLE_NMT_KO")));
+        }
+        jdbc.update("UPDATE toilet_translation SET manual_override=1 WHERE toilet_id=3 AND locale='zh-tw'");
+        jdbc.update("UPDATE toilet_translation SET reviewed_at=NOW() WHERE toilet_id=4 AND locale='zh-tw'");
+        jdbc.update("UPDATE toilet SET visibility_status='HIDDEN' WHERE toilet_id=5");
+        jdbc.update("UPDATE toilet SET name='변경' WHERE toilet_id=6");
+        jdbc.update("UPDATE toilet_translation SET road_address='新安郡知島邑海濟島路1283-25' WHERE toilet_id=7 AND locale='zh-tw'");
+        assertEquals(1, queue.correctPlaceNames());
+        assertEquals(0, queue.correctPlaceNames());
+        assertEquals("海鮮城 A|新安郡智島邑海濟島路1283-24|新安郡智島邑邑內里350-8", jdbc.queryForObject(
+                "SELECT CONCAT_WS('|',name,road_address,jibun_address) FROM toilet_translation WHERE toilet_id=2 AND locale='zh-tw'", String.class));
+        assertEquals(5, jdbc.queryForObject("SELECT COUNT(*) FROM toilet_translation WHERE locale='zh-tw' AND road_address LIKE '%知島邑%'", Integer.class));
+        assertTrue(provider.calls.isEmpty());
+        verifyNoInteractions(budget);
+    }
+
     private FacilityTranslationQueue.Outcome runDue() {
         jdbc.update("UPDATE facility_translation_queue SET due_at=UTC_TIMESTAMP(6)-INTERVAL 1 SECOND");
         assertTrue(queue.ready(true));
