@@ -19,6 +19,8 @@ import java.util.stream.Collectors;
 import javax.sql.DataSource;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.core.io.ByteArrayResource;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -96,6 +98,92 @@ class GrowthServiceTest {
     }
     private void facilities(int count) {
         for(int id=1;id<=count;id++) {facility(id,id<=count/2?"30110":"30140");review(id,id,id%5+1);}
+    }
+
+    private void hideFirstForOwner() {
+        jdbc.execute("ALTER TABLE toilet ADD visibility_version BIGINT DEFAULT 0");
+        jdbc.execute("ALTER TABLE toilet ADD hidden_event_id BIGINT");
+        jdbc.execute("CREATE TABLE toilet_private_access(toilet_id BIGINT PRIMARY KEY,user_id BIGINT,visibility_version BIGINT)");
+        jdbc.execute("CREATE TABLE toilet_visibility_event(event_id BIGINT PRIMARY KEY,toilet_id BIGINT,action VARCHAR(24),previous_version BIGINT,occurred_at DATETIME)");
+        jdbc.update("INSERT INTO toilet_visibility_event VALUES(7,1,'HIDE_PRIVATE',2,'2026-10-06 00:00:00')");
+        jdbc.update("INSERT INTO toilet_private_access VALUES(1,1,3)");
+        jdbc.update("UPDATE toilet SET visibility_status='HIDDEN_PRIVATE',visibility_version=3,hidden_event_id=7 WHERE toilet_id=1");
+    }
+
+    @Test void privateOwnerKeepsExistingFacilityDistrictAndMedalThroughRepeatedReconciliation() {
+        facilities(3);
+        call(()->growth.initializePolicy(true));
+        var awarded=call(()->growth.backfillUser(1,true)).reconcile();
+        assertEquals(6,awarded.earnedCount());
+        hideFirstForOwner();
+        review(4,1,4);
+        jdbc.update("UPDATE toilet_review SET created_at='2026-10-07 00:00:00' WHERE review_id=4");
+        for(int i=0;i<2;i++) {
+            var result=call(()->growth.backfillUser(1,true));
+            assertEquals(3,result.preview().eligibleReviews());
+            assertEquals(1,result.preview().excludedReasons().get("FACILITY_HIDDEN"));
+            assertEquals(0,result.preview().deltaXp());
+            assertEquals(0,result.reconcile().earnedCount());
+            assertEquals(0,result.reconcile().revokedCount());
+            assertEquals(awarded.totalXp(),result.reconcile().totalXp());
+        }
+        assertEquals(3,jdbc.queryForObject("SELECT COUNT(*) FROM growth_review_evidence",Integer.class));
+        assertEquals(6,jdbc.queryForObject("SELECT COUNT(*) FROM growth_xp_event",Integer.class));
+        assertEquals(1,GrowthLedger.currentTargets(jdbc).size());
+    }
+
+    @Test void retainedReviewNeverCompletesANewMedalOrRecreatesAMissingAward() {
+        for(int i=1;i<=3;i++) facility(i,"30110");
+        review(1,1,4);
+        call(()->growth.initializePolicy(true));
+        call(()->growth.backfillUser(1,true));
+        hideFirstForOwner();
+        review(2,2,4);review(3,3,5);
+        var result=call(()->growth.backfillUser(1,true));
+        assertEquals(50,result.preview().expectedXp());
+        assertEquals(50,result.reconcile().totalXp());
+        assertEquals(2,result.reconcile().earnedCount());
+        assertEquals(0,jdbc.queryForObject("SELECT COUNT(*) FROM growth_award WHERE award_kind LIKE 'MEDAL%'",Integer.class));
+        jdbc.update("DELETE FROM growth_xp_event");
+        jdbc.update("DELETE FROM growth_award");
+        var rebuild=call(()->growth.backfillUser(1,true));
+        assertEquals(40,rebuild.preview().expectedXp());
+        assertEquals(40,rebuild.reconcile().totalXp());
+        assertEquals(0,jdbc.queryForObject("SELECT COUNT(*) FROM growth_award WHERE award_key='T:1'",Integer.class));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings={
+            "UPDATE toilet_private_access SET user_id=2",
+            "UPDATE toilet_private_access SET visibility_version=2",
+            "UPDATE toilet SET hidden_event_id=8",
+            "UPDATE toilet_visibility_event SET previous_version=1",
+            "UPDATE toilet_visibility_event SET action='HIDE_DUPLICATE'",
+            "UPDATE toilet_visibility_event SET toilet_id=2",
+            "UPDATE toilet_review SET created_at='2026-10-06 00:00:00'",
+            "UPDATE growth_review_evidence SET created_at='2026-10-06 00:00:00'",
+            "UPDATE growth_review_evidence SET created_at='2026-10-06 00:00:01'",
+            "UPDATE growth_review_evidence SET created_at='2026-09-30 00:00:00'",
+            "UPDATE growth_review_evidence SET toilet_id=2",
+            "UPDATE growth_review_evidence SET review_key='00000000-0000-4000-8000-000000000099'",
+            "DELETE FROM growth_review_evidence",
+            "UPDATE toilet_review SET author_detached=TRUE",
+            "UPDATE toilet_review SET cleanliness=0",
+            "UPDATE toilet_review SET paper_available=NULL",
+            "DELETE FROM toilet_review_submission",
+            "INSERT INTO growth_review_exclusion SELECT review_id,review_key,'excluded',CURRENT_TIMESTAMP FROM toilet_review"
+    })
+    void invalidPrivateEvidenceStillRevokesAwards(String invalidate) {
+        facility(1,"30110");facility(2,"30140");review(1,1,4);
+        call(()->growth.initializePolicy(true));
+        assertEquals(30,call(()->growth.backfillUser(1,true)).reconcile().totalXp());
+        hideFirstForOwner();
+        jdbc.update(invalidate);
+        var result=call(()->growth.backfillUser(1,true));
+        assertEquals(0,result.preview().eligibleReviews());
+        assertEquals(0,result.preview().expectedXp());
+        assertEquals(0,result.reconcile().totalXp());
+        assertEquals(0,jdbc.queryForObject("SELECT COUNT(*) FROM growth_review_evidence",Integer.class));
     }
 
     @Test void publicAuthorRankFollowsCurrentLevelAndExcludesInactiveAccounts() {
