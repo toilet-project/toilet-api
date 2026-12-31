@@ -204,6 +204,7 @@ public class ToiletTranslationRepository {
 
     private static String addressStatus(TranslationInput input) {
         if ("ko".equals(input.locale())) return "SOURCE";
+        if ("LOCAL_PARTIAL_V1".equals(input.addressSource())) return "PARTIAL";
         return hasText(input.roadAddress()) || hasText(input.jibunAddress()) ? "TRANSLATED" : "NO_RESULT";
     }
 

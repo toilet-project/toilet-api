@@ -133,7 +133,7 @@ public class ToiletService {
                 })
                 .toList();
 
-        return ToiletMapSearchResponse.markers(mapLevel, markers);
+        return ToiletMapSearchResponse.markers(mapLevel, ReviewedMapLocation.markers(markers));
     }
 
     /** Compact marker read used only on a shared, fixed map cell cache miss. */
@@ -158,7 +158,7 @@ public class ToiletService {
                     assignment == null ? null : assignment.displayName(),
                     assignment == null ? Map.of() : assignment.translations(), translations, row.getFilterFlags());
         });
-        return ToiletMapSearchResponse.markers(8, markers);
+        return ToiletMapSearchResponse.markers(8, ReviewedMapLocation.markers(markers));
     }
 
     public ToiletMapCellBatch getMapCellBatch(
@@ -168,14 +168,15 @@ public class ToiletService {
         if (count > MAX_NAMED_CELLS) {
             throw new IllegalArgumentException("이름이 포함된 지도 마커는 한 번에 최대 6칸까지 조회할 수 있습니다.");
         }
-        return ToiletMapCellBatch.of(readCellMarkers(southLat, northLat, westLng, eastLng, (row, group, names) -> {
+        var markers = readCellMarkers(southLat, northLat, westLng, eastLng, (row, group, names) -> {
             var translations = names.entrySet().stream().collect(java.util.stream.Collectors.toUnmodifiableMap(
                     Map.Entry::getKey, entry -> new ToiletMapCellBatch.Translation(entry.getValue())));
             return new ToiletMapCellBatch.Marker(row.getId(), row.getName(), row.getToiletType(),
                     row.getLatitude().doubleValue(), row.getLongitude().doubleValue(),
                     group == null ? null : group.groupId(), group == null ? null : group.displayName(),
                     group == null ? Map.of() : group.translations(), translations, row.getFilterFlags(), 3);
-        }));
+        });
+        return ToiletMapCellBatch.of(ReviewedMapLocation.batch(markers));
     }
 
     @FunctionalInterface
@@ -228,10 +229,11 @@ public class ToiletService {
     }
 
     private static List<double[]> filterPoints(List<ToiletFilterPointProjection> points) {
-        return points.stream()
+        var projected = points.stream()
                 .map(row -> new double[] { row.getId(), row.getLatitude().doubleValue(),
                         row.getLongitude().doubleValue(), row.getFilterFlags() })
                 .toList();
+        return ReviewedMapLocation.points(projected);
     }
 
     /**

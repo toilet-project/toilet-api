@@ -123,7 +123,7 @@ final class FacilityTranslationQueue {
     }
 
     // Check live canonical fields as well as the mirror. Never hold locks during an HTTP request.
-    private void verify(Source source, boolean lock) {
+    void verify(Source source, boolean lock) {
         var job = source.job();
         var found = jdbc.query("""
                 SELECT t.name, t.road_address, t.jibun_address FROM toilet t
@@ -140,6 +140,14 @@ final class FacilityTranslationQueue {
         if (found.isEmpty() || !found.getFirst()) throw new Superseded();
         if (FacilityRegionEvidence.required(source.korean())
                 && !source.plan().equals(FacilityRegionEvidence.plan(jdbc, source.korean(), lock))) throw new Superseded();
+    }
+
+    boolean saveVerified(Source source, FacilityVerifiedParts parts) {
+        return new FacilitySourceReview(this, jdbc, tx, repository, translations).apply(source, parts);
+    }
+
+    int recheckLocal() {
+        return new FacilitySourceReview(this, jdbc, tx, repository, translations).recheck();
     }
 
     void reserve(Source source) {

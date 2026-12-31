@@ -39,6 +39,7 @@ class FacilityTranslationQueueMySqlTest {
                     toilet_id BIGINT NOT NULL PRIMARY KEY,
                     name VARCHAR(255), road_address VARCHAR(500), jibun_address VARCHAR(500),
                     mng_no VARCHAR(50), phone_number VARCHAR(50), coordinate_source VARCHAR(30),
+                    data_source VARCHAR(25) DEFAULT 'PUBLIC_DATA',
                     latitude DECIMAL(10,7), longitude DECIMAL(10,7),
                     open_time VARCHAR(50),
                     region_revision BIGINT NOT NULL DEFAULT 1,
