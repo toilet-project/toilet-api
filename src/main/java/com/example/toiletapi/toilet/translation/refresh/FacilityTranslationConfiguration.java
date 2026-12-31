@@ -66,8 +66,20 @@ class FacilityTranslationConfiguration {
             return;
         }
         // Keep slow translation calls off Spring's shared cache and notification scheduler.
+        executor.scheduleWithFixedDelay(this::recheckLocal, 0, 6, TimeUnit.HOURS);
         if (externalEnabled) executor.execute(() -> recover(0));
         executor.scheduleWithFixedDelay(this::poll, 5, 5, TimeUnit.SECONDS);
+    }
+
+    // Also observes non-text evidence (e.g. a confirmed pin) that does not change the KO hash.
+    void recheckLocal() {
+        try {
+            if (!queue.installed()) return;
+            int changed = queue.recheckLocal();
+            log.info("Facility local review complete: {} changed", changed);
+        } catch (RuntimeException failed) {
+            log.warn("Facility local review postponed ({})", failed.getClass().getSimpleName());
+        }
     }
 
     private void recover(int attempt) {

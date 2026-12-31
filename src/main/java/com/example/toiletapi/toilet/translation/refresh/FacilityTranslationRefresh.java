@@ -82,6 +82,20 @@ final class FacilityTranslationRefresh {
             review.record("KO_NAME_EMPTY");
             return Outcome.REVIEW;
         }
+        var parts = FacilityVerifiedParts.match(source.korean());
+        if (parts.isPresent()) {
+            if (!queue.saveVerified(source, parts.get())) {
+                review.record("EN_ADDR_DETAIL");
+                return Outcome.REVIEW;
+            }
+            if (parts.get().reason() == null) return Outcome.DONE;
+            review.record(parts.get().reason());
+            return Outcome.REVIEW;
+        }
+        if (FacilitySourceReview.ambiguous(source.korean())) {
+            review.record("EN_ADDR_DETAIL");
+            return Outcome.REVIEW;
+        }
         boolean retry = false;
         boolean rejectedText = false;
         boolean waiting = false;
@@ -100,7 +114,8 @@ final class FacilityTranslationRefresh {
                 }
             }
             // Never reuse data from an older edit when several changes have been coalesced.
-            Text reusable = previous.filter(row -> fill || row.sourceHash().equals(source.job().previousHash()))
+            Text reusable = previous.filter(row -> !FacilitySourceReview.local(row))
+                    .filter(row -> fill || row.sourceHash().equals(source.job().previousHash()))
                     .orElse(null);
             // Never dispatch zh-HK to a separately billed model or copy another facility's derived row.
             if (locale.equals("zh-hk")) {
